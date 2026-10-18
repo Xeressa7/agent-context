@@ -141,6 +141,24 @@ dosyası açık bir iş olarak kabul edilir ve OPEN indeksinde yer alır; yalnı
 dosyasında yalnız kapanan madde silinir; dosya başka açık maddeler kaldığı için
 yaşar. `sessions/CURRENT.md` indeks değil, son turun kanıt ve devam kaydıdır.
 
+**CURRENT.md ezilme kapısı.** CURRENT.md'yi her oturum elle yazar; paralel iki
+oturumdan biri eski kopyasının üstüne kendi turunu yazınca diğerinin commit'li
+tur bloğu silinir. `ctx validate` (dolayısıyla pre-commit) HEAD'deki CURRENT.md
+ile index'tekini karşılaştırır: bir tur bloğu (`#`/`##` ile başlayan `Tur`
+başlığı) kaybolurken **ondan daha eski bir blok duruyorsa** hata verir; mesaj
+kaybolan başlığı ve geri getirme yolunu (`git show HEAD:sessions/CURRENT.md`)
+söyler. Meşru yollar serbesttir: en eski uçtan budama (yeni tur üste eklenir,
+alttan silinir; dosya sona ekliyorsa yön tersine döner), dosyayı baştan yazma,
+kendi bloğunu düzenleme (başlık değişse de gövdenin yarısı duruyorsa aynı tur
+sayılır) ve başlığı hafızadaki başka bir dosyaya (arşiv) taşıma. Bunların
+dışındaki bilinçli silme için kaçış `CTX_CURRENT_BUDA=1 git commit ...`.
+Ölçüldü (yapit, 2026-10-18): CURRENT.md'ye dokunan 672 commit'in yüzlercesi
+eski turu elle budamıştı, yani silmeyi yasaklayan kapı neredeyse her commit'i
+durdururdu; bu kural ise 36'sında tetiklendi (gerçek ezilmeler, örn. `4420dcc`
+tur 65'i 66 ile 64 arasından düşürdü, ve oturumun kendi turunu baştan yeniden
+yazdığı birkaç vaka) ve son 209 commit'te hiç tetiklenmedi. Commit'e hiç girmemiş yarış (iki oturum da commit etmeden yazdı)
+git'te görünmez, kapı onu yakalamaz.
+
 **Kapanan madde SİLİNİR, işaretlenmez.** İşaretlenip bırakılan madde iki maliyet
 üretir: bir sonraki oturum onu okumak için token harcar ve iş listesinden iş
 alırken aynı işi yeniden alabilir. Neyin kapandığı git geçmişindedir; task

@@ -341,6 +341,7 @@ func Check(memory string, full bool) ([]Finding, error) {
 	today := time.Now()
 
 	findings := taskStateFindings(memory)
+	findings = append(findings, currentTourFindings(memory)...)
 	for _, n := range notes {
 		path := n.Rel
 		add := func(level, msg string) { findings = append(findings, Finding{level, path, msg}) }
