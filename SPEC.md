@@ -360,6 +360,32 @@ Bu aynı zamanda bayatlığa karşı en ucuz önlemdir. Bir dosyayı anlatan not
 dosya okunurken ya da değiştirilirken ajanın önüne gelir: bayat iddianın zarar
 verebileceği an da, düzeltilebileceği an da budur.
 
+## Tarihe göre bayatlık — `ctx stale`
+
+Hatırlatma notu ancak dosyaya dokunulunca getirir. Kodu değiştiren ajan notu açmayı
+atlarsa not sessizce bayatlar. `ctx stale` bunu tarihten yakalar: notun andığı bir
+dosya, notun son commit'inden SONRA değiştiyse not adaydır. Yalnız rapor verir:
+notu değiştirmez, çıkış kodu 0'dır. Karar ajanındır.
+
+- **Not zamanı:** hafıza deposundaki son commit'i. Commitlenmemiş düzenleme "şu an"
+  sayılır. Git bilmiyorsa frontmatter `updated` kullanılır.
+- **Dosya eşlemesi:** hatırlatmanın kurallarıyla aynı. Yol son ekle eşleşir. Çıplak
+  ad yalnız genel değilse, not katalog değilse ve o adı tek dosya taşıyorsa eşleşir.
+- **Güçlü / zayıf:** commit'in SİLDİĞİ ya da yeniden yazdığı satırlarda notun ters
+  tırnakla andığı bir kod tanımlayıcısı (`_grup_oku`, `FIRMA_SORUN_GECIS`) geçiyorsa
+  aday güçlüdür. Üçten fazla notta geçen tanımlayıcı (`yibfId`, `tenant_id`) ayırt
+  edici sayılmaz. Zayıf adaylar `--weak` verilmedikçe gizlidir.
+- **Pencere:** varsayılan olarak son capture kararından beri, yani bu oturum.
+  `--since TARIH` ya da `--all` (her notun kendi tarihinden beri) verilebilir.
+- `ctx close` aynı raporu karar kaydedilmeden önce basar (en çok 8 not).
+
+Ölçüm (yapit, 2026-10-26): 2,5 günde 177 commit vardı. Yalnız tarih 137 notu
+işaretledi. Sembol koşulu eklenince 22 güçlü aday kaldı. Elle bakılan örneklerden
+`senkron-periyotlari` gerçekten bayattı ("kolon düşecek" diyordu, kolon düşmüştü),
+`ebis-celik-raporu` ise yanlış pozitifti (yalnız bir docstring satırı değişmişti).
+Göremediği durumlar: notu yanlış yapıp andığı dosyalara dokunmayan değişiklik, ve
+iddiayı düzeltmeyen not düzenlemesi.
+
 ## Kurulum
 
 Yeni bir projede sistem **tek komutla** kurulur (proje kökünde):

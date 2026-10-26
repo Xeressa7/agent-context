@@ -27,6 +27,7 @@ Kullanim:
   ctx hook index | capture-check | recall | flush  (oturum kancalari — harness cagirir)
    ctx preferences [--repo YOL] [--profile normal|ekonomik|manuel] [--index-budget N]
   ctx audit [--repo YOL] [--top N]       (Geçerli/Tarihçe düzenine geçmesi gereken notlar — salt okunur)
+  ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] (anlattığı kod nottan sonra değişen notlar — salt okunur)
    ctx self-update [--check]  (kurulumu güncelle: fetch + fast-forward)
 
 Butun komutlar Go'da. Eski Turkce bayrak adlari gizli takma ad olarak kabul edilir.
@@ -68,6 +69,8 @@ func run(env cli.Env, args []string) int {
 		return runPreferences(env, args[1:])
 	case "audit":
 		return runMaintenance(env, args[1:])
+	case "stale":
+		return runStale(env, args[1:])
 	case "self-update":
 		return runSelfUpdate(env, args[1:])
 	case "-h", "--help", "help":
@@ -304,6 +307,20 @@ func runMaintenance(env cli.Env, args []string) int {
 		return 2
 	}
 	return cli.Maintenance(env, opts)
+}
+
+func runStale(env cli.Env, args []string) int {
+	fs := newFlagSet("stale")
+	opts := cli.StaleOptions{}
+	fs.StringVar(&opts.Repo, "repo", "", "manifest aramasinin baslayacagi dizin")
+	fs.BoolVar(&opts.All, "all", false, "yalniz bu oturum degil, her notun kendi tarihinden beri")
+	fs.StringVar(&opts.Since, "since", "", "pencere baslangici: YYYY-MM-DD ya da YYYY-MM-DDTHH:MM")
+	fs.IntVar(&opts.Top, "top", 0, "en fazla kac not gosterilsin (0 = hepsi)")
+	fs.BoolVar(&opts.Weak, "weak", false, "notun andigi sembole dokunmayan degisiklikleri de goster")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	return cli.Stale(env, opts)
 }
 
 func runSelfUpdate(env cli.Env, args []string) int {

@@ -24,7 +24,8 @@ import (
 //	                 deliberate runs)
 //
 // The level split matters: a 90-day-old note is NOT stale, it is REVIEW-DUE.
-// Real staleness needs machine-checkable anchors, which do not exist yet.
+// Real staleness needs machine-checkable anchors, which do not exist yet;
+// the date-based proxy is `ctx stale` (stale.go).
 
 var requiredFields = []string{"title", "description", "updated"}
 

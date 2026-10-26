@@ -189,7 +189,17 @@ func Close(env Env, opts CloseOptions) int {
 		return 0
 	}
 
+	// Report-only, and before the record lands: the window is "since the
+	// previous decision", i.e. this session's commits.
+	staleWarn := func() {
+		if hits, err := StaleNotes(ctx, repo, sessionStart(ctx.MemoryPath)); err == nil && len(hits) > 0 {
+			env.printf("\n")
+			printStale(env, ctx, hits, "bu oturum", staleShowTop, false)
+		}
+	}
+
 	if !opts.None && len(opts.Notes) == 0 {
+		staleWarn()
 		shownHead := head
 		if shownHead == "" {
 			shownHead = "?"
@@ -232,6 +242,7 @@ func Close(env Env, opts CloseOptions) int {
 		}
 	}
 
+	staleWarn()
 	if err := appendRecord(ctx.MemoryPath, record); err != nil {
 		env.errorf("HATA: capture log yazilamadi: %s\n", err)
 		return 2
