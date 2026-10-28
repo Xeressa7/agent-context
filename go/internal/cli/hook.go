@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
 	"github.com/Xeressa7/agent-context/go/internal/store"
@@ -111,6 +112,9 @@ func HookCaptureCheck(env Env, repo string) int {
 			extra = "\n\nO oturumun HAM DOKUMU kancayla kaydedildi (okumak icin ac, " +
 				"hepsini birden yukleme):\n" + strings.Join(names, "\n") + "\n" +
 				"Bulguyu nota tasidiktan sonra dokum dosyasini SIL."
+			if line := pendingBacklogLine(ctx.MemoryPath, time.Time{}); line != "" {
+				extra += "\nToplam " + line + "."
+			}
 		}
 	}
 

@@ -56,3 +56,27 @@ func TestSearchSkipsHistoryByDefault(t *testing.T) {
 		t.Errorf("--history ile bulunmali:\n%s", out2.String())
 	}
 }
+
+// Kalıcı notta iş durumu ("henüz yok", "yapılacak") aday sayılır; Tarihçe'deki
+// sayılmaz; audit_skip ile bilerek gelecek anlatan not (fikir havuzu) dışarıda.
+func TestMaintenanceFlagsPendingState(t *testing.T) {
+	ctx, proj := indexArea(t)
+	mem := ctx.MemoryPath
+	writeFile(t, filepath.Join(mem, "ctx.yaml"), "audit_skip: [decisions/havuz.md]\n")
+	pending := "---\ntitle: p\ndescription: d\n---\n\n## Geçerli\n\n- Uç henüz yok.\n- Ekran yapılacak.\n" +
+		"- Onay bekliyor.\n\n## Tarihçe\n\n- 2026-10-01: henüz yok idi\n"
+	writeFile(t, filepath.Join(mem, "facts", "durumlu.md"), pending)
+	writeFile(t, filepath.Join(mem, "decisions", "havuz.md"), pending)
+
+	env, out, _ := testEnv()
+	if code := Maintenance(env, MaintenanceOptions{Repo: proj, Top: 10}); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	got := out.String()
+	if !strings.Contains(got, "facts/durumlu.md") || !strings.Contains(got, "durum ifadesi 3") {
+		t.Errorf("Geçerli'deki 3 durum ifadesi sayilmali (Tarihçe'deki degil):\n%s", got)
+	}
+	if strings.Contains(got, "havuz.md") {
+		t.Errorf("audit_skip'teki not raporda olmamali:\n%s", got)
+	}
+}

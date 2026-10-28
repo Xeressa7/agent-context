@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Capture kararı: yargı ajanın, disiplin aracın. "Durable bulgu yok" geçerli
@@ -115,5 +116,30 @@ func TestWorkStateStaysInside(t *testing.T) {
 	}
 	if !strings.Contains(head, "a@") || !strings.Contains(head, "b@") {
 		t.Errorf("parmak izi alt repolardan gelmeli: %q", head)
+	}
+}
+
+// Bekleyen ham döküm birikimi kapanışta görünür: kaç tane, en eskisi kaç günlük,
+// kaç gün sonra okunmadan budanacak. Kapsama sayacı yalnız kararları sayar.
+func TestPendingBacklogLine(t *testing.T) {
+	mem := t.TempDir()
+	dir := filepath.Join(mem, filepath.FromSlash(flushDir))
+	now := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
+	if line := pendingBacklogLine(mem, now); line != "" {
+		t.Errorf("döküm yokken satır basılmamalı: %q", line)
+	}
+	for i, age := range []int{1, 5} {
+		p := filepath.Join(dir, "claude-"+itoa(i)+".md")
+		writeFile(t, p, "x\n")
+		when := now.AddDate(0, 0, -age)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line := pendingBacklogLine(mem, now)
+	for _, want := range []string{"islenmemis ham dokum: 2", "en eskisi 5 gun", "2 gun icinde OKUNMADAN budanir"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("%q yok: %q", want, line)
+		}
 	}
 }

@@ -175,3 +175,28 @@ func TestLostCandidatesExtraction(t *testing.T) {
 		t.Errorf("dosyalar = %v", files)
 	}
 }
+
+// Çatı reposundaki izli dosya (AGENTS.md) var sayılır — `ctx close` hafızanın
+// İÇİNDEN koşsa da. Önceden toplevel hafızanın kendisi çıkıp atlanıyor, çatı hiç
+// görülmüyordu; alt repodan silinmiş AGENTS.md "silinmiş dosya" sanılıyordu.
+func TestLostFileUmbrellaSeenFromInsideMemory(t *testing.T) {
+	root, code, mem, t0 := staleArea(t)
+	writeFile(t, filepath.Join(code, "AGENTS.md"), "eski\n")
+	commitCode(t, code, t0.Add(-30*time.Minute), "agents eklendi")
+	gitOK(t, code, "rm", "-q", "AGENTS.md")
+	commitCode(t, code, t0.Add(time.Hour), "agents cati'ya tasindi")
+
+	gitOK(t, root, "init", "--quiet")
+	writeFile(t, filepath.Join(root, "AGENTS.md"), "cati\n")
+	gitOK(t, root, "add", "AGENTS.md")
+	gitAt(t, root, t0.Add(time.Hour), "commit", "-qm", "cati")
+
+	recallNote(t, mem, "facts/kural.md", "## Geçerli\n\nKural `AGENTS.md` dosyasinda.")
+	gitOK(t, mem, "add", "-A")
+	gitAt(t, mem, t0.Add(2*time.Hour), "commit", "-qm", "kural")
+
+	out := lostSection(t, mem)
+	if strings.Contains(out, "facts/kural.md") {
+		t.Errorf("çatıda izli AGENTS.md silinmiş sayılmamalı:\n%s", out)
+	}
+}

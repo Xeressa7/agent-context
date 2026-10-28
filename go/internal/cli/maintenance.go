@@ -24,7 +24,13 @@ import (
 //   - an override phrase in the prose ("... kaldırıldı", "artık"): an old and
 //     a new statement standing side by side;
 //   - size: a 50 KB note is opened whole for one paragraph;
-//   - a decision without `## Geçerli`: decisions are what gets overridden.
+//   - a decision without `## Geçerli`: decisions are what gets overridden;
+//   - a pending phrase ("henüz yok", "yapılacak", "bekliyor"): a durable note
+//     carrying work STATE. State belongs in tasks/; measured on yapit
+//     (2026-10-28) ~80 such lines said "open" for work the code had already
+//     done, and ~45 planned items never reached tasks/ at all;
+//   - history outweighing the present: a Tarihçe longer than the note's
+//     current text means the note grew as a log (personel-bildirge: 73%).
 
 type MaintenanceOptions struct {
 	Repo string
@@ -40,17 +46,21 @@ var codeSpan = regexp.MustCompile("`[^`]*`")
 var statusWords = []string{"uygulandi", "kodlandi", "yapildi", "cozuldu", "tamamlandi",
 	"kapandi", "done", "implemented", "fixed", "shipped"}
 
+var pendingMarkers = []string{"henuz yok", "yapilmadi", "yapilacak", "bekliyor", "ertelendi",
+	"acik is", "uygulanmadi", "todo", "not yet", "pending"}
+
 var overrideMarkers = []string{"kaldirildi", "vazgecildi", "iptal edildi", "yerine gecti",
 	"artik ", "eskiden", "tersine cevrildi", "no longer", "superseded", "reverted"}
 
 type maintenanceRow struct {
 	rel                    string
 	size, dated, overrides int
+	pending, historyPct    int
 	hasCurrent, isDecision bool
 	score                  float64
 }
 
-func maintenanceRowFor(n store.Note, status, override []string) maintenanceRow {
+func maintenanceRowFor(n store.Note, status, override, pending []string) maintenanceRow {
 	r := maintenanceRow{
 		rel:        n.Rel,
 		size:       len(n.Body),
@@ -63,13 +73,24 @@ func maintenanceRowFor(n store.Note, status, override []string) maintenanceRow {
 			r.dated++
 		}
 	}
-	for _, line := range strings.Split(core.CurrentBody(n.Body), "\n") {
+	current := core.CurrentBody(n.Body)
+	for _, line := range strings.Split(current, "\n") {
 		// Code spans name things (`superseded_by`); they do not state a change.
-		if containsAny(core.Fold(codeSpan.ReplaceAllString(line, "")), override) {
+		folded := core.Fold(codeSpan.ReplaceAllString(line, ""))
+		if containsAny(folded, override) {
 			r.overrides++
 		}
+		if containsAny(folded, pending) {
+			r.pending++
+		}
 	}
-	r.score = float64(r.dated)*2 + float64(r.overrides)*3 + float64(r.size)/5000
+	if r.size > 0 {
+		r.historyPct = (r.size - len(current)) * 100 / r.size
+	}
+	r.score = float64(r.dated)*2 + float64(r.overrides)*3 + float64(r.pending) + float64(r.size)/5000
+	if r.historyPct >= 40 && r.size >= 3000 {
+		r.score += 2
+	}
 	if r.isDecision && !r.hasCurrent {
 		r.score += 2
 	}
@@ -108,6 +129,11 @@ func Maintenance(env Env, opts MaintenanceOptions) int {
 	config := store.MemoryConfig(ctx.MemoryPath)
 	status := append(foldAll(statusWords), foldAll(config.List("status_markers"))...)
 	override := append(foldAll(overrideMarkers), foldAll(config.List("override_markers"))...)
+	pending := append(foldAll(pendingMarkers), foldAll(config.List("pending_markers"))...)
+	skip := map[string]bool{}
+	for _, rel := range config.List("audit_skip") {
+		skip[rel] = true
+	}
 
 	var rows []maintenanceRow
 	layered, active := 0, 0
@@ -116,7 +142,10 @@ func Maintenance(env Env, opts MaintenanceOptions) int {
 			continue
 		}
 		active++
-		r := maintenanceRowFor(n, status, override)
+		if skip[n.Rel] {
+			continue
+		}
+		r := maintenanceRowFor(n, status, override, pending)
 		if r.hasCurrent {
 			layered++
 		}
@@ -145,6 +174,12 @@ func Maintenance(env Env, opts MaintenanceOptions) int {
 		if r.overrides > 0 {
 			why = append(why, fmt.Sprintf("geri-alma ifadesi %d", r.overrides))
 		}
+		if r.pending > 0 {
+			why = append(why, fmt.Sprintf("durum ifadesi %d", r.pending))
+		}
+		if r.historyPct >= 40 && r.size >= 3000 {
+			why = append(why, fmt.Sprintf("tarihçe %%%d", r.historyPct))
+		}
 		if r.size >= 10000 {
 			why = append(why, fmt.Sprintf("%d KB", r.size/1000))
 		}
@@ -159,7 +194,8 @@ func Maintenance(env Env, opts MaintenanceOptions) int {
 	if len(rows) > 0 {
 		env.printf("\nDuzen: en ustte `## Geçerli` (yalniz bugun gecerli olan, degisince BASTAN yazilir),\n" +
 			"en altta `## Tarihçe` (degisiklik basina tek satir: tarih · eski -> yeni · kimin karari).\n" +
-			"Karar notunda hangisinin gecerli oldugunu urun sahibi soyler; fact notunda kod.\n")
+			"Karar notunda hangisinin gecerli oldugunu urun sahibi soyler; fact notunda kod.\n" +
+			"Durum ifadesi (\"henuz yok\", \"yapilacak\"): is tasks/'a gider, not ona [[bag]] verir.\n")
 	}
 	return 0
 }

@@ -215,6 +215,9 @@ func Close(env Env, opts CloseOptions) int {
 			last := records[len(records)-1]
 			env.printf("son karar: %s · %s\n", orQuestion(last.Timestamp), orQuestion(last.Decision))
 		}
+		if line := pendingBacklogLine(ctx.MemoryPath, time.Time{}); line != "" {
+			env.printf("⚠ %s\n", line)
+		}
 		env.printf("\nKARAR BEKLENIYOR — bu oturumda kalici bir bulgu var mi?\n")
 		env.printf("  yok  : ctx close --none \"gerekce\"\n")
 		env.printf("  var  : ctx close --note pitfalls/ornek.md [--note ...]\n")
@@ -277,6 +280,11 @@ func Close(env Env, opts CloseOptions) int {
 	if len(records) > 0 {
 		env.printf("  Capture Decision Coverage: %d/%d oturum kararla kapandi\n",
 			closed, len(records))
+	}
+	// The coverage above counts decisions only; a session that ended without one
+	// leaves a digest instead, so the backlog is the uncovered part.
+	if line := pendingBacklogLine(ctx.MemoryPath, time.Time{}); line != "" {
+		env.printf("  ⚠ %s\n", line)
 	}
 	return 0
 }

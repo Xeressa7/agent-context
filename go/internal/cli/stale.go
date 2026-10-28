@@ -319,6 +319,14 @@ func codeRepos(ctx store.Context, repo string) []codeRepo {
 	if top := git(repo, "rev-parse", "--show-toplevel"); top != "" && withinBoundary(top, boundary) {
 		add(top)
 	}
+	// The umbrella itself, whatever the working directory. Run from inside the
+	// memory (where `ctx close` usually runs) the toplevel above IS the memory
+	// and is skipped, so the umbrella's tracked files (AGENTS.md) were never
+	// seen and every note naming them was reported as a lost file
+	// (measured on yapit 2026-10-28: 4 of 27 hits).
+	if _, err := os.Stat(filepath.Join(boundary, ".git")); err == nil {
+		add(boundary)
+	}
 	if entries, err := os.ReadDir(boundary); err == nil {
 		for _, e := range entries {
 			child := filepath.Join(boundary, e.Name())

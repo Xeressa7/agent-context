@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -355,4 +356,49 @@ func prunePending(dir string, keepDays int, now time.Time) {
 			os.Remove(p)
 		}
 	}
+}
+
+// pendingBacklog summarises the digests still waiting: how many, how old the
+// oldest is, and in how many days the prune will delete it unread. Measured on
+// yapit (2026-10-28): 35 digests sat for up to 7 days while the capture check
+// showed only the last three; about half held findings recorded nowhere else,
+// and the oldest were one flush away from being pruned unread.
+func pendingBacklog(memory string, now time.Time) (count, oldestDays, pruneInDays int) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var oldest time.Time
+	for _, p := range pendingDigests(memory) {
+		st, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		count++
+		if oldest.IsZero() || st.ModTime().Before(oldest) {
+			oldest = st.ModTime()
+		}
+	}
+	if count == 0 {
+		return 0, 0, -1
+	}
+	oldestDays = int(now.Sub(oldest).Hours() / 24)
+	pruneInDays = -1
+	if keep := store.MemoryConfig(memory).Int("pending_keep_days", pendingKeepDays); keep > 0 {
+		if pruneInDays = keep - oldestDays; pruneInDays < 0 {
+			pruneInDays = 0
+		}
+	}
+	return count, oldestDays, pruneInDays
+}
+
+func pendingBacklogLine(memory string, now time.Time) string {
+	count, oldest, prune := pendingBacklog(memory, now)
+	if count == 0 {
+		return ""
+	}
+	line := fmt.Sprintf("islenmemis ham dokum: %d (%s/, en eskisi %d gun)", count, flushDir, oldest)
+	if prune >= 0 {
+		line += fmt.Sprintf(" · en eskisi %d gun icinde OKUNMADAN budanir", prune)
+	}
+	return line
 }
