@@ -74,7 +74,7 @@ alias olarak çalışmaya devam eder; yardım metninde görünmez.
 | `ctx hook index` / `hook capture-check` | SessionStart kancaları (harness çağırır) |
 | `ctx hook flush` | SessionEnd/PreCompact kancası: ham oturum dökümünü `sessions/.pending/`e düşürür |
 | `ctx audit [--top N]` | Geçerli/Tarihçe düzenine geçmesi gereken notları sıralar (salt okunur) |
-| `ctx stale [--all \| --since TARIH] [--weak]` | Andığı kod nottan sonra değişen notları raporlar; `ctx close` da basar (salt okunur) |
+| `ctx stale [--all \| --since TARIH] [--weak] [--no-lost]` | Andığı kod nottan sonra değişen (katman 1) ve andığı ad/dosya kodda kalmayan (katman 2, `KAYIP SEMBOL`) notları raporlar; `ctx close` da basar (salt okunur) |
 | `ctx hook recall` | PostToolUse kancası: ajanın okuduğu/değiştirdiği dosyayı anan notları bağlama ekler |
 | `ctx preferences [--profile normal\\|ekonomik\\|manuel] [--index-budget N]` | Oturum bağlam tercihi: harita bütçesi + otomatik harita |
 

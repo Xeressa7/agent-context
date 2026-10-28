@@ -55,6 +55,9 @@ type StaleOptions struct {
 	Since string // explicit window start: YYYY-MM-DD or YYYY-MM-DDTHH:MM
 	Top   int    // notes shown; 0 = all
 	Weak  bool   // also list notes whose named symbols the change did not touch
+	// NoLost skips layer 2 (lost.go): notes naming an identifier or file that
+	// is gone from the code. It is window-independent and runs by default.
+	NoLost bool
 }
 
 type codeRepo struct{ name, dir string }
@@ -114,9 +117,18 @@ func Stale(env Env, opts StaleOptions) int {
 	}
 	if len(hits) == 0 {
 		env.printf("✓ bayat aday yok · %s\n", window)
-		return 0
+	} else {
+		printStale(env, ctx, hits, window, opts.Top, opts.Weak)
 	}
-	printStale(env, ctx, hits, window, opts.Top, opts.Weak)
+	if !opts.NoLost {
+		lost, err := LostSymbols(ctx, repo)
+		if err != nil {
+			env.printf("HATA: %s\n", err)
+			return 2
+		}
+		env.printf("\n")
+		printLost(env, ctx, lost, opts.Top)
+	}
 	return 0
 }
 

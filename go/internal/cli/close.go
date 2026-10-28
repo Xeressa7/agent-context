@@ -196,6 +196,12 @@ func Close(env Env, opts CloseOptions) int {
 			env.printf("\n")
 			printStale(env, ctx, hits, "bu oturum", staleShowTop, false)
 		}
+		// Layer 2 is state, not window: the same lost names show until the note
+		// is fixed, so only a short list is printed.
+		if hits, err := LostSymbols(ctx, repo); err == nil && len(hits) > 0 {
+			env.printf("\n")
+			printLost(env, ctx, hits, lostShowTop)
+		}
 	}
 
 	if !opts.None && len(opts.Notes) == 0 {

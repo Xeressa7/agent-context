@@ -27,7 +27,7 @@ Kullanim:
   ctx hook index | capture-check | recall | flush  (oturum kancalari — harness cagirir)
    ctx preferences [--repo YOL] [--profile normal|ekonomik|manuel] [--index-budget N]
   ctx audit [--repo YOL] [--top N]       (Geçerli/Tarihçe düzenine geçmesi gereken notlar — salt okunur)
-  ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] (anlattığı kod nottan sonra değişen notlar — salt okunur)
+  ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] [--no-lost] (anlattığı kod nottan sonra değişen + andığı ad kodda kalmayan notlar — salt okunur)
    ctx self-update [--check]  (kurulumu güncelle: fetch + fast-forward)
 
 Butun komutlar Go'da. Eski Turkce bayrak adlari gizli takma ad olarak kabul edilir.
@@ -317,6 +317,7 @@ func runStale(env cli.Env, args []string) int {
 	fs.StringVar(&opts.Since, "since", "", "pencere baslangici: YYYY-MM-DD ya da YYYY-MM-DDTHH:MM")
 	fs.IntVar(&opts.Top, "top", 0, "en fazla kac not gosterilsin (0 = hepsi)")
 	fs.BoolVar(&opts.Weak, "weak", false, "notun andigi sembole dokunmayan degisiklikleri de goster")
+	fs.BoolVar(&opts.NoLost, "no-lost", false, "kayip sembol bolumunu (katman 2) atla")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

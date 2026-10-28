@@ -386,6 +386,39 @@ işaretledi. Sembol koşulu eklenince 22 güçlü aday kaldı. Elle bakılan ör
 Göremediği durumlar: notu yanlış yapıp andığı dosyalara dokunmayan değişiklik, ve
 iddiayı düzeltmeyen not düzenlemesi.
 
+### Katman 2 — kayıp sembol
+
+Tarih eşlemesi dosyaya dokunulmayan yeniden adlandırmayı göremez. `ctx stale` ikinci
+bir bölümle (`KAYIP SEMBOL`) tersini sorar, tarihten bağımsız: notun **Geçerli**
+metninde ters tırnakla andığı tanımlayıcı ya da dosya kodda hâlâ var mı? Yalnız rapor;
+`--no-lost` bölümü atlar. `ctx close` en çok 5 notluk özetini basar.
+
+- **Hangi aralar sembol:** yalnız tek tanımlayıcı zinciri (`a.b_c`, `Mod::fn`, `fn()`,
+  `dosya.py::test_x`); komut, ifade, SQL, URL değil. Kod görünümlü (snake, camel,
+  ALLCAPS), en az 5 karakter, commit hash'i değil. Düz sözcük hiç aday olmaz.
+- **Kodda var mı:** kod repolarının izlediği her metin dosyası (belge `.md`, kilit
+  dosyası, ikili, 2 MB üstü hariç) bir kez okunur; belirteç BÜTÜN sözcük eşleşir
+  (`eski_fonk`, `eski_fonk_v2` içinde sayılmaz) ve dosya yolundaki adlar da sayılır
+  (`test_x` = `tests/test_x.py`). Çatı (umbrella) deposunun kendisi kod sayılmaz.
+- **"Vardı ve gitti":** ad yalnız geçmişte bir kod dosyasının yamasında geçtiyse
+  kayıp sayılır (`git log -G`, yalnız kod uzantıları, `--no-textconv`). Hiç var
+  olmamış ad (uzak sistemin alan adı, Windows çağrısı, henüz yazılmamış işlev) aday
+  değildir. Dosya yolu da böyle: git geçmişi o yolun silindiğini söylemiyorsa
+  (sunucu yolu, üretilen dosya) aday değildir.
+- **Kasıtlı anmalar:** satır (ya da aynı paragraftaki komşu düzyazı satırı) adın
+  gittiğini söylüyorsa ("kaldırıldı", "artık yok", "yerine", "söküldü") ya da not
+  kaldırmayı anlatıyorsa (başlık/açıklama: söküm, silerken) aday sayılmaz ya da
+  "kasıtlı olabilir" imiyle sona iner. `tasks/` ve `sessions/` bu denetimin dışındadır:
+  henüz var olmayan adları anarlar.
+
+Ölçüm (yapit, 2026-10-28, 266 not): ham ters tırnak aralığı 9710 benzersiz; ilk
+sürüm (yalnız "kodda yok") 94 not, geçmiş koşulu 57, kasıtlı anma ve dosya adı
+düzeltmeleriyle 33 not. Süre ~5 sn (git geçmiş taraması baskın; üç depo paralel).
+Elle bakılan üç 10'luk örneklem (filtre ayarlanırken, sırayla): 7, 7 ve (son sürümde) 8
+gerçek bayat; kalanı yanlış pozitif. Kalan yanlış pozitif türleri:
+uzak sistemin alan adı bir zamanlar fikstürde geçmiş (`isCancelled`), SQL yerleşiği
+(`pg_terminate_backend`), geçmiş olayı örnek veren ders notu.
+
 ## Kurulum
 
 Yeni bir projede sistem **tek komutla** kurulur (proje kökünde):
