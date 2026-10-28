@@ -410,6 +410,14 @@ func Check(memory string, full bool) ([]Finding, error) {
 			}
 		}
 
+		// History may name task files that were merged away; only what the
+		// note states as current must point at a live file.
+		if status, _ := core.Validity(fm); status == core.StatusActive {
+			for _, ref := range deadTaskRefs(memory, core.CurrentBody(body)) {
+				add("uyari", "olmayan task dosyasina isaret: "+ref)
+			}
+		}
+
 		// review-due applies to ACTIVE notes only. An archived note already
 		// says it does not describe today; asking it for freshness is
 		// meaningless.
@@ -434,6 +442,7 @@ func Check(memory string, full bool) ([]Finding, error) {
 			}
 		}
 	}
+	findings = append(findings, stateHygieneFindings(memory, stems)...)
 	return findings, nil
 }
 
