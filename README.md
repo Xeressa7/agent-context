@@ -1,6 +1,12 @@
 # agent-context
 
-Bir ürünün **harness-bağımsız kalıcı bilgi deposu** ve onu yöneten `ctx` aracı.
+LLM kodlama ajanları için **harness-bağımsız kalıcı hafıza** ve onu yöneten `ctx` aracı.
+İki katmanı vardır:
+
+- **Proje hafızası** — bir ürün hakkında bilinenler (`<proje>/.memory`): kararlar,
+  tuzaklar, sistemin nasıl çalıştığı, açık işler.
+- **Genel (kişisel) katman** — kullanıcı ve makinesi (`~/.memory`): kim olduğu, kuralları,
+  son oturumlar, makine kurulumu. Her yerden ulaşılır, proje oturumuna bedel ödetmez.
 
 Bilgi Markdown + Git'te yaşar. Claude auto-memory, editör gömülü hafızası ve
 benzerleri **kanonik değildir** — yalnız önbellek/adapter'dır. Amaç: harness
@@ -13,8 +19,40 @@ Standart: [`SPEC.md`](SPEC.md) · Sürüm: `VERSION` · Bağımlılık: **yok**
 
 ```sh
 git clone <bu-repo> ~/.agent-context
+cd ~/.agent-context && go build -o bin/ctx.bin ./go/cmd/ctx
 # PATH'e: ~/.agent-context/bin
+
+ctx bootstrap --global                  # kişisel katman (bir kez, makine başına)
+cd <proje> && ctx bootstrap --project <ad>   # proje hafızası (proje başına)
 ```
+
+## İki katman — bir oturum ne görür
+
+Bir oturum en çok iki katman görür: çalışma dizininden yukarı doğru bulunan en yakın
+`context.yaml`'ın **proje hafızası** ve `~/.config/agent-context/config.yaml`'ın gösterdiği
+**genel katman**. Kural: proje oturumu kişisel bilgi için neredeyse hiç bedel ödemez;
+kişisel bilgi, kullanıcının konu olduğu yerde gelir.
+
+| | Proje oturumu (`~/Dev/proje`) | Proje dışı oturum (`~`, masaüstü, …) |
+|---|---|---|
+| Oturum başı | proje haritası + tek satır kişisel referans | kimlik paketi + kişisel harita |
+| Kullanıcının kuralları | `~/.claude/CLAUDE.md` importu — her oturum, her alt ajan | aynı |
+| "Nerede kalmıştık?" | `ctx recap`: önce projenin `CURRENT.md`'si, sonra kimlik | kimlik + son oturumlar |
+| `ctx search` | yalnız proje (`--layer genel` ile kişisel) | kişisel |
+| Dosyaya dokununca | proje notları + makine dosyasının tam yolunu anan kişisel not | kişisel |
+| Kapanış | `ctx close --note …`; katman notun yolundan anlaşılır | aynı; kod durumu kapısı yok |
+
+**Kimlik paketi** (`~/.memory/profil/`): `Kimlik.md` (kim, nasıl hitap edilir),
+`Kurallar.md` (düzeltmelerden çıkan kurallar), `Son-Oturum.md` (devir kartları),
+`Konular.md` (süren konular). Kuralları `ctx rule "kural — gerekçe"` ekler; devir
+kartlarını oturum kapanış kancası **kendisi** yazar — ajana "oturum sonunda şunu yaz"
+görevi verilmez, çünkü oturumun bittiği ajana söylenmez.
+
+Neden kurallar kancayla değil `~/.claude/CLAUDE.md` ile: kanca çıktısı yalnız ana
+oturuma gider, alt ajanlar onu görmez; CLAUDE.md her projede, her alt ajanda ve
+`/compact` sonrası yüklenir. Oturum başı enjeksiyonun tamamı 9.000 karakterle
+sınırlıdır (Claude Code 10.000'in üstünü dosyaya döker ve modele yalnız önizleme
+gösterir). Ayrıntı: [`SPEC.md`](SPEC.md) "Genel katman".
 
 ## Güncelleme
 
@@ -157,7 +195,11 @@ Bir vaka değiştirilecekse önce o cümle okunur (bu zorunluluk da testli).
   hiyerarşik harita gerekir.
 - `bootstrap` kancaları yalnız Claude Code'a kurar; diğer araçlar dosyadan okur
   (`AGENTS.md` bloğu) ama otomatik kurulumları yoktur.
-- Çok yazarlı/ekip senaryosu tanımsız.
+- Çok yazarlı/ekip senaryosu tanımsız; genel katman tek kullanıcılıktır.
+- Devam sorusu kancası Türkçe/İngilizce bilinen kalıpları tanır; gerisini model
+  referans satırından okuyup `ctx recap` çalıştırarak karşılar.
+- Codex'te kurallar `~/.codex/AGENTS.md`'ye **kopya** olarak gider (import yok);
+  `ctx rule` kopyayı tazeler, elle düzenleme kaybolur.
 - Keşif derinliği 1: daha derindeki yerleşimler ne uyarılır ne yazılır
   (`ctx doctor` yalnız komşuları tarar).
 
