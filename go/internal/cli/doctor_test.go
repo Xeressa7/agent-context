@@ -53,6 +53,18 @@ func TestDoctorScopeField(t *testing.T) {
 	}
 }
 
+// Mutlak memory_path olduğu gibi kullanılır; manifest dizinine eklenmez.
+func TestDoctorAbsoluteMemoryPath(t *testing.T) {
+	env, out, _ := testEnv()
+	repo := doctorArea(t, doctorManifest)
+	mem := filepath.Join(filepath.Dir(repo), "mem")
+	writeFile(t, filepath.Join(repo, "context.yaml"),
+		"version: 1\nproject: p\nmemory_path: "+filepath.ToSlash(mem)+"\nscope: [current]\n")
+	if code := Doctor(env, repo); code != 0 {
+		t.Fatalf("mutlak yol çözülmeli, exit = %d:\n%s", code, out.String())
+	}
+}
+
 func TestDoctorNoManifest(t *testing.T) {
 	env, out, _ := testEnv()
 	if code := Doctor(env, t.TempDir()); code != 1 {

@@ -264,7 +264,11 @@ func scaffoldMemory(memory, project string) error {
 			return err
 		}
 	}
-	return nil
+	// Raw session digests (`ctx hook flush`) are transcripts: they must never
+	// reach the memory's history. SPEC said they were ignored, but nothing
+	// wrote the rule — only yapit's hand-made .gitignore covered it, and one
+	// `git add -A` elsewhere would have committed them (found 2026-11-25).
+	return writeText(filepath.Join(memory, ".gitignore"), flushDir+"/\n")
 }
 
 // template reads one embedded scaffolding file.

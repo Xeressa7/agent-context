@@ -82,6 +82,9 @@ type recallHit struct {
 // RecallForFile lists the notes that name a file, path matches first. Exported
 // for adapters (a Python harness, an MCP server) that want the hook's answer.
 func RecallForFile(ctx store.Context, file string) ([]recallHit, error) {
+	if ctx.Personal {
+		return recallPersonal(ctx, file)
+	}
 	target := strings.ToLower(strings.ReplaceAll(file, `\`, "/"))
 	base := target[strings.LastIndex(target, "/")+1:]
 	if !strings.Contains(base, ".") {
@@ -102,7 +105,7 @@ func RecallForFile(ctx store.Context, file string) ([]recallHit, error) {
 	scope := store.RepoScope(ctx.Data)
 	var byPath, byName []recallHit
 	for _, n := range notes {
-		if !core.Visible(n.FrontMatter, scope, false) {
+		if !core.Visible(n.FrontMatter, scope, false) || core.Private(n.FrontMatter) {
 			continue
 		}
 		pathHit, nameHit := false, false
@@ -148,6 +151,58 @@ func RecallForFile(ctx store.Context, file string) ([]recallHit, error) {
 	return hits, nil
 }
 
+// personalRefPattern is a backticked ABSOLUTE or home-relative path:
+// `~/.zshrc`, `/etc/sudoers.d/10-x`, `~/bin/rdp-start`. A personal memory is
+// about machine files, which are often dotfiles or have no extension at all —
+// fileRefPattern needs a name-dot-extension and missed every one of them
+// (measured 2026-11-25: ~/.zshrc and ~/bin/rdp-start recalled nothing).
+var personalRefPattern = regexp.MustCompile("`((?:~|/)[^`\\s]+)`")
+
+// recallPersonal matches EXACT paths only (after ~ expansion). No bare-name
+// matching: a personal note naming `config.yaml` must not fire on every
+// project's config.yaml.
+func recallPersonal(ctx store.Context, file string) ([]recallHit, error) {
+	abs, err := filepath.Abs(store.ExpandHome(file))
+	if err != nil {
+		return nil, nil
+	}
+	if mem, err := filepath.Abs(ctx.MemoryPath); err == nil &&
+		strings.HasPrefix(strings.ToLower(abs), strings.ToLower(mem)+string(filepath.Separator)) {
+		return nil, nil // editing memory is not machine work
+	}
+	target := strings.ToLower(filepath.ToSlash(abs))
+	notes, err := store.LoadNotes(ctx.MemoryPath)
+	if err != nil {
+		return nil, err
+	}
+	var hits []recallHit
+	for _, n := range notes {
+		if !core.Visible(n.FrontMatter, nil, false) || core.Private(n.FrontMatter) {
+			continue
+		}
+		distinct := map[string]bool{}
+		hit := false
+		for _, m := range personalRefPattern.FindAllStringSubmatch(core.CurrentBody(n.Body), -1) {
+			ref := strings.ToLower(filepath.ToSlash(store.ExpandHome(m[1])))
+			distinct[ref] = true
+			if ref == target {
+				hit = true
+			}
+		}
+		if hit {
+			hits = append(hits, recallHit{rel: n.Rel, description: n.FrontMatter["description"],
+				byPath: true, refs: len(distinct)})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].refs != hits[j].refs {
+			return hits[i].refs < hits[j].refs
+		}
+		return hits[i].rel < hits[j].rel
+	})
+	return hits, nil
+}
+
 // HookRecall is the PostToolUse hook for the file tools (Read/Edit/Write).
 func HookRecall(env Env, repo string) int {
 	raw, err := io.ReadAll(env.stdin())
@@ -175,12 +230,8 @@ func HookRecall(env Env, repo string) int {
 	if repo == "" {
 		repo = payload.Cwd
 	}
-	ctx, err := store.LoadContext(repo)
-	if err != nil || !autoRecallOn(ctx.Data) {
-		return 0
-	}
-	hits, err := RecallForFile(ctx, file)
-	if err != nil || len(hits) == 0 {
+	layers := store.Layers(repo)
+	if len(layers) == 0 {
 		return 0
 	}
 
@@ -195,21 +246,36 @@ func HookRecall(env Env, repo string) int {
 			}
 		}
 	}
-	base := filepath.Dir(ctx.ManifestPath)
 	var lines, added []string
-	for _, h := range hits {
-		if len(lines) == recallTop {
-			break
-		}
-		if seen[h.rel] {
+	for i, ctx := range layers {
+		if !autoRecallOn(ctx.Data) {
 			continue
 		}
-		shown := filepath.Join(ctx.MemoryPath, filepath.FromSlash(h.rel))
-		if rel, err := filepath.Rel(base, shown); err == nil {
-			shown = rel
+		hits, err := RecallForFile(ctx, file)
+		if err != nil {
+			continue
 		}
-		lines = append(lines, "- `"+filepath.ToSlash(shown)+"` — "+shorten(h.description, 110))
-		added = append(added, h.rel)
+		// The global layer is a guest in a project session: one note at most.
+		limit := recallTop
+		if i > 0 {
+			limit = len(lines) + 1
+		}
+		for _, h := range hits {
+			if len(lines) >= limit {
+				break
+			}
+			// The seen key carries the layer for the global memory only, so a
+			// project's existing seen-files keep matching unchanged.
+			key := h.rel
+			if ctx.Layer == store.LayerGlobal {
+				key = store.LayerGlobal + ":" + h.rel
+			}
+			if seen[key] {
+				continue
+			}
+			lines = append(lines, "- `"+recallShownPath(ctx, h.rel)+"` — "+shorten(h.description, 110))
+			added = append(added, key)
+		}
 	}
 	if len(lines) == 0 {
 		return 0
@@ -231,6 +297,20 @@ func HookRecall(env Env, repo string) int {
 	}
 	env.printf("%s\n", out)
 	return 0
+}
+
+// recallShownPath spells a hit so the agent can open it from its working
+// directory: relative to the manifest for a project, from $HOME for the global
+// layer.
+func recallShownPath(ctx store.Context, rel string) string {
+	shown := filepath.Join(ctx.MemoryPath, filepath.FromSlash(rel))
+	if ctx.Layer == store.LayerGlobal {
+		return store.TildePath(shown)
+	}
+	if r, err := filepath.Rel(filepath.Dir(ctx.ManifestPath), shown); err == nil {
+		shown = r
+	}
+	return filepath.ToSlash(shown)
 }
 
 // recallSeenPath is the per-session record of shown notes. It lives in the OS

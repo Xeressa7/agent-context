@@ -21,6 +21,9 @@ type SearchOptions struct {
 	// History also scores the `## Tarihçe` sections. Off by default: a
 	// superseded decision must not surface as if it held today.
 	History bool
+	// Layer picks one layer ("proje" | "genel"); "" is the primary layer only —
+	// inside a project the personal layer is never searched unless asked for.
+	Layer string
 }
 
 type searchHit struct {
@@ -40,14 +43,27 @@ type searchHit struct {
 // word did not appear literally. Ranking still rewards full coverage, so AND's
 // ordering quality survives without its silent eliminations.
 func Search(env Env, opts SearchOptions) int {
-	ctx, err := store.LoadContext(opts.Repo)
-	if err != nil {
+	var layers []store.Context
+	hintPersonal := false
+	if opts.Layer != "" {
+		ctx, err := store.LoadLayer(opts.Repo, opts.Layer)
+		if err != nil {
+			env.printf("HATA: %s.\n", err)
+			return 2
+		}
+		layers = []store.Context{ctx}
+	} else if layers = store.Layers(opts.Repo); len(layers) > 1 {
+		// A project search stays a project search: the personal layer is
+		// reached with --layer genel, never paid for by default.
+		layers = layers[:1]
+		hintPersonal = true
+	} else if len(layers) == 0 {
 		// Python surumu bu hatayi STDOUT'a basar ve hook'lar ciktiyi oradan
 		// okur; akim da davranisin parcasi, stderr'e kaydirilamaz.
+		_, err := store.LoadContext(opts.Repo)
 		env.printf("HATA: %s.\n", err)
 		return 2
 	}
-	scope := store.RepoScope(ctx.Data)
 
 	var words []string
 	for _, w := range strings.Fields(opts.Query) {
@@ -59,10 +75,35 @@ func Search(env Env, opts SearchOptions) int {
 	}
 	phrase := core.Fold(strings.Join(strings.Fields(opts.Query), " "))
 
+	for _, ctx := range layers {
+		hits, err := searchLayer(ctx, opts, words, phrase)
+		if err != nil {
+			env.errorf("HATA: hafiza okunamadi: %s\n", err)
+			return 2
+		}
+		// The global layer's paths are spelled from $HOME: the agent opens
+		// them from a working directory that has nothing to do with them.
+		prefix := ""
+		if ctx.Layer == store.LayerGlobal {
+			prefix = store.TildePath(ctx.MemoryPath) + "/"
+		}
+		printHits(env, hits, prefix, opts.Top, len(words))
+		if hintPersonal && len(hits) == 0 {
+			env.printf("(kisisel katmanda aramak icin: --layer genel)\n")
+		}
+		if !ctx.Personal {
+			printArchive(env, ctx, words, phrase)
+		}
+	}
+	return 0
+}
+
+// searchLayer scores one layer's notes for the query.
+func searchLayer(ctx store.Context, opts SearchOptions, words []string, phrase string) ([]searchHit, error) {
+	scope := store.RepoScope(ctx.Data)
 	notes, err := store.LoadNotes(ctx.MemoryPath)
 	if err != nil {
-		env.errorf("HATA: hafiza okunamadi: %s\n", err)
-		return 2
+		return nil, err
 	}
 
 	var hits []searchHit
@@ -111,30 +152,29 @@ func Search(env Env, opts SearchOptions) int {
 		}
 		return hits[i].path < hits[j].path
 	})
+	return hits, nil
+}
 
+func printHits(env Env, hits []searchHit, prefix string, top, words int) {
 	shown := hits
-	if len(shown) > opts.Top {
-		shown = shown[:opts.Top]
+	if len(shown) > top {
+		shown = shown[:top]
 	}
-	multi := len(words) > 1
 	for _, h := range shown {
 		coverage := ""
-		if multi {
-			coverage = fmt.Sprintf(" · %d/%d", h.matched, len(words))
+		if words > 1 {
+			coverage = fmt.Sprintf(" · %d/%d", h.matched, words)
 		}
-		env.printf("%s · %s · [%s]%s · %s\n",
-			h.path, h.validity, strings.Join(h.reasons, "+"), coverage,
+		env.printf("%s%s · %s · [%s]%s · %s\n",
+			prefix, h.path, h.validity, strings.Join(h.reasons, "+"), coverage,
 			clip(h.description, 120))
 	}
-	if len(hits) > opts.Top {
-		env.printf("(+%d sonuç daha — \"--top N\" ile artır)\n", len(hits)-opts.Top)
+	if len(hits) > top {
+		env.printf("(+%d sonuç daha — \"--top N\" ile artır)\n", len(hits)-top)
 	}
 	if len(hits) == 0 {
 		env.printf("(eslesme yok)\n")
 	}
-
-	printArchive(env, ctx, words, phrase)
-	return 0
 }
 
 // printArchive lists hits from an INHERITED, non-canonical index (a flat list

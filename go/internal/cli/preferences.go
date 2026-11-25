@@ -122,6 +122,11 @@ func Preferences(env Env, opts PreferencesOptions) int {
 			profileName(budget, auto), budget, state)
 		return 0
 	}
+	if ctx.ManifestPath == "" {
+		env.printf("HATA: genel katmanin ayarlari %s icinde (index_budget, index_style, "+
+			"auto_index, auto_recall); elle duzenleyin.\n", store.TildePath(store.GlobalConfigPath()))
+		return 2
+	}
 	raw, err := os.ReadFile(ctx.ManifestPath)
 	if err != nil {
 		env.errorf("HATA: context.yaml okunamadi: %s\n", err)

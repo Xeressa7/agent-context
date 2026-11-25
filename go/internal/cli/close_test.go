@@ -106,8 +106,15 @@ func TestWorkStateStaysInside(t *testing.T) {
 		gitOK(t, d, "commit", "-qm", "ilk")
 		writeFile(t, filepath.Join(d, "kirli.txt"), "is\n")
 	}
+	// Hafıza deposu da çatının altında ve kirli: iş sayılmamalı.
+	mem := filepath.Join(roof, ".memory")
+	if err := os.MkdirAll(mem, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitOK(t, mem, "init", "--quiet")
+	writeFile(t, filepath.Join(mem, "yeni-not.md"), "x\n")
 
-	name, head, dirty := workState(roof, roof)
+	name, head, dirty := workState(roof, roof, mem)
 	if name != "cati" {
 		t.Errorf("repo = %q, ev dizinine tırmandı", name)
 	}
@@ -116,6 +123,9 @@ func TestWorkStateStaysInside(t *testing.T) {
 	}
 	if !strings.Contains(head, "a@") || !strings.Contains(head, "b@") {
 		t.Errorf("parmak izi alt repolardan gelmeli: %q", head)
+	}
+	if strings.Contains(head, ".memory@") {
+		t.Errorf("hafıza deposu parmak izine girmemeli: %q", head)
 	}
 }
 

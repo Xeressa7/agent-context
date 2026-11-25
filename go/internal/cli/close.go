@@ -37,6 +37,9 @@ type CloseOptions struct {
 	NoneReason string   // its optional argument
 	Notes      []string // --note, repeatable
 	Check      bool     // --check
+	// Layer picks the memory: "" = primary, "genel" = the global layer (a
+	// personal finding closed from inside a project).
+	Layer string
 }
 
 // captureRecord is written as one JSON line. Field ORDER matters: the Python
@@ -86,7 +89,12 @@ func repoState(dir string) (head string, dirty int) {
 // When the umbrella is not a repo, the repositories beneath it are AGGREGATED,
 // so the gate also works in a multi-repo layout. The HEAD fingerprint is built
 // from their heads, so a commit in any one of them re-arms the gate.
-func workState(repo, boundary string) (name, head string, dirty int) {
+//
+// The memory repository is not work: its own uncommitted notes are what a
+// capture decision PRODUCES, so counting them re-armed the gate right after
+// every close (measured 2026-11-25 on a $HOME memory: 8 of 9 "dirty" files were
+// the memory's own). Same rule as codeRepos.
+func workState(repo, boundary, memory string) (name, head string, dirty int) {
 	top := git(repo, "rev-parse", "--show-toplevel")
 	if top != "" && withinBoundary(top, boundary) {
 		head, dirty = repoState(top)
@@ -106,7 +114,7 @@ func workState(repo, boundary string) (name, head string, dirty int) {
 			continue
 		}
 		child := filepath.Join(boundary, e.Name())
-		if _, err := os.Stat(filepath.Join(child, ".git")); err != nil {
+		if _, err := os.Stat(filepath.Join(child, ".git")); err != nil || sameDir(child, memory) {
 			continue
 		}
 		childHead, childDirty := repoState(child)
@@ -117,6 +125,17 @@ func workState(repo, boundary string) (name, head string, dirty int) {
 		dirty += childDirty
 	}
 	return filepath.Base(boundary), strings.Join(parts, ","), dirty
+}
+
+// sameDir compares two directories after making them absolute; an empty side
+// never matches.
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	x, err1 := filepath.Abs(a)
+	y, err2 := filepath.Abs(b)
+	return err1 == nil && err2 == nil && strings.EqualFold(x, y)
 }
 
 // withinBoundary reports whether a git top level lies at or below the manifest
@@ -159,7 +178,7 @@ func readCaptureLog(memory string) []captureRecord {
 
 // Close records the session's capture decision.
 func Close(env Env, opts CloseOptions) int {
-	ctx, err := store.LoadContext(opts.Repo)
+	ctx, err := store.LoadLayer(opts.Repo, opts.Layer)
 	if err != nil {
 		env.printf("HATA: %s.\n", err) // stdout — bkz. search.go
 		return 2
@@ -170,10 +189,26 @@ func Close(env Env, opts CloseOptions) int {
 			repo = wd
 		}
 	}
-	// Sinir: manifest dizini — git aramasi projeden disari cikamaz.
-	name, head, dirty := workState(repo, filepath.Dir(ctx.ManifestPath))
 	records := readCaptureLog(ctx.MemoryPath)
 
+	// A personal memory has no code: there is no HEAD to fingerprint and no
+	// dirtiness that means "work happened". Run from $HOME, workState summed
+	// every repo under it (.nvm, .oh-my-zsh, the tool itself) and re-armed the
+	// gate on every session start (measured 2026-11-25). The decision is still
+	// recorded; it just is not gated on code state.
+	var name, head string
+	var dirty int
+	if ctx.Personal {
+		name = ctx.Data.Str("project")
+	} else {
+		// Sinir: manifest dizini — git aramasi projeden disari cikamaz.
+		name, head, dirty = workState(repo, filepath.Dir(ctx.ManifestPath), ctx.MemoryPath)
+	}
+
+	if opts.Check && ctx.Personal {
+		env.printf("✓ kisisel katman: kod durumu kapisi yok\n")
+		return 0
+	}
 	if opts.Check {
 		var last *captureRecord
 		if len(records) > 0 {
@@ -192,6 +227,9 @@ func Close(env Env, opts CloseOptions) int {
 	// Report-only, and before the record lands: the window is "since the
 	// previous decision", i.e. this session's commits.
 	staleWarn := func() {
+		if ctx.Personal {
+			return // no code to go stale against
+		}
 		if hits, err := StaleNotes(ctx, repo, sessionStart(ctx.MemoryPath)); err == nil && len(hits) > 0 {
 			env.printf("\n")
 			printStale(env, ctx, hits, "bu oturum", staleShowTop, false)
@@ -232,6 +270,7 @@ func Close(env Env, opts CloseOptions) int {
 		Dirty:     dirty,
 	}
 	if len(opts.Notes) > 0 {
+		opts.Notes = memoryRelNotes(ctx.MemoryPath, opts.Notes)
 		var missing []string
 		for _, n := range opts.Notes {
 			if info, err := os.Stat(filepath.Join(ctx.MemoryPath, filepath.FromSlash(n))); err != nil || info.IsDir() {
@@ -287,6 +326,23 @@ func Close(env Env, opts CloseOptions) int {
 		env.printf("  ⚠ %s\n", line)
 	}
 	return 0
+}
+
+// memoryRelNotes accepts a note as the map shows it — `~/.memory/facts/x.md`
+// for the global layer — as well as memory-relative, and records it relative.
+func memoryRelNotes(memory string, notes []string) []string {
+	out := make([]string, len(notes))
+	for i, n := range notes {
+		out[i] = n
+		p := store.ExpandHome(filepath.FromSlash(n))
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		if rel, err := filepath.Rel(memory, p); err == nil && !strings.HasPrefix(rel, "..") {
+			out[i] = filepath.ToSlash(rel)
+		}
+	}
+	return out
 }
 
 func appendRecord(memory string, record captureRecord) error {

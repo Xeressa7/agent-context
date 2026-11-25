@@ -16,15 +16,16 @@ import (
 const usage = `ctx — agent context araci (Go)
 
 Kullanim:
-  ctx search <sorgu> [--repo YOL] [--all] [--top N] [--min PUAN] [--history]
-  ctx index [--repo YOL] [--all] [--write] [--check]
-  ctx validate [--repo YOL] [--memory YOL] [--full]
+  ctx search <sorgu> [--repo YOL] [--layer proje|genel] [--all] [--top N] [--min PUAN] [--history]
+  ctx index [--repo YOL] [--layer proje|genel] [--all] [--write] [--check]
+  ctx validate [--repo YOL] [--layer proje|genel] [--memory YOL] [--full]
   ctx doctor [--repo YOL]
-  ctx close [--repo YOL] [--none [GEREKCE]] [--note YOL]... [--check]
+  ctx close [--repo YOL] [--layer proje|genel] [--none [GEREKCE]] [--note YOL]... [--check]
   ctx init <proje> [--memory-path YOL] [--role current|legacy] [--components LISTE]
   ctx migrate [--repo YOL] [--dry-run]
   ctx bootstrap --project AD [--memory-path YOL] [--role ...] [--components ...] [--dry-run] [--update-skills]
-  ctx hook index | capture-check | recall | flush  (oturum kancalari — harness cagirir)
+  ctx bootstrap --global [--memory-path ~/.memory] [--project kisisel] [--dry-run]   (her yerde gorunen kisisel katman)
+  ctx hook index | capture-check | recall | flush | prompt  (oturum kancalari — harness cagirir)
    ctx preferences [--repo YOL] [--profile normal|ekonomik|manuel] [--index-budget N]
   ctx audit [--repo YOL] [--top N]       (Geçerli/Tarihçe düzenine geçmesi gereken notlar — salt okunur)
   ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] [--no-lost] (anlattığı kod nottan sonra değişen + andığı ad kodda kalmayan notlar — salt okunur)
@@ -127,6 +128,7 @@ func runSearch(env cli.Env, args []string) int {
 	fs.IntVar(&opts.Top, "top", 8, "en fazla kac kanonik sonuc gosterilsin")
 	fs.Float64Var(&opts.Min, "min", 0, "bu puanin altindaki sonuclari gizle")
 	boolFlag(fs, &opts.History, "history", "tarihce", "notlarin Tarihce bolumlerinde de ara")
+	fs.StringVar(&opts.Layer, "layer", "", "yalniz bir katman: proje | genel")
 	flags, rest := reorder(fs, args)
 	if err := fs.Parse(flags); err != nil {
 		return 2
@@ -146,6 +148,7 @@ func runIndex(env cli.Env, args []string) int {
 	fs.BoolVar(&opts.All, "all", false, "kapsam filtresi uygulama")
 	boolFlag(fs, &opts.Write, "write", "yaz", "hedef dosyalardaki ctx:index blogunu tazele")
 	boolFlag(fs, &opts.Check, "check", "kontrol", "bloklar bayat mi? yazmaz; bayatsa cikis 1")
+	fs.StringVar(&opts.Layer, "layer", "", "katman: proje | genel")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -157,6 +160,7 @@ func runValidate(env cli.Env, args []string) int {
 	opts := cli.ValidateOptions{}
 	fs.StringVar(&opts.Repo, "repo", "", "manifest aramasinin baslayacagi dizin")
 	fs.StringVar(&opts.Memory, "memory", "", "hafiza deposunun yolu (manifest aramayi atlar)")
+	fs.StringVar(&opts.Layer, "layer", "", "katman: proje | genel")
 	boolFlag(fs, &opts.Full, "full", "tam", "PII/secret taramasini da kos (pahali)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -209,6 +213,13 @@ func runClose(env cli.Env, args []string) int {
 			opts.Notes = append(opts.Notes, v)
 		case "--check", "-check", "--kontrol", "-kontrol":
 			opts.Check = true
+		case "--layer", "-layer", "--katman", "-katman":
+			v, ok := next()
+			if !ok {
+				fmt.Fprintf(os.Stderr, "HATA: --layer bir deger bekliyor (proje | genel).\n")
+				return 2
+			}
+			opts.Layer = v
 		case "--none", "-none", "--yok", "-yok":
 			opts.None = true
 			if hasInline {
@@ -257,7 +268,9 @@ func runMigrate(env cli.Env, args []string) int {
 func runBootstrap(env cli.Env, args []string) int {
 	fs := newFlagSet("bootstrap")
 	opts := cli.BootstrapOptions{}
-	stringFlag(fs, &opts.Project, "project", "proje", "proje adi (zorunlu)")
+	global := false
+	fs.BoolVar(&global, "global", false, "genel (kisisel) katmani kur: ~/.memory + kullanici ayari; cwd'ye yazmaz")
+	stringFlag(fs, &opts.Project, "project", "proje", "proje adi (zorunlu; --global ile varsayilan kisisel)")
 	fs.BoolVar(&opts.UpdateSkills, "update-skills", false, "sablondan farkli skill dosyalarini sablonla degistir")
 	fs.StringVar(&opts.MemoryPath, "memory-path", "", "hafiza deposunun yolu")
 	fs.StringVar(&opts.Role, "role", "current", "kapsam etiketi (current|legacy)")
@@ -265,6 +278,10 @@ func runBootstrap(env cli.Env, args []string) int {
 	boolFlag(fs, &opts.Dry, "dry-run", "kuru", "hicbir sey yazma, ne yapacagini goster")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if global {
+		return cli.BootstrapGlobal(env, cli.GlobalBootstrapOptions{
+			Memory: opts.MemoryPath, Project: opts.Project, Dry: opts.Dry})
 	}
 	if opts.Project == "" {
 		fmt.Fprint(os.Stderr, "HATA: --project zorunlu.\n")
@@ -348,7 +365,7 @@ func runHook(env cli.Env, args []string) int {
 		return 2
 	}
 	if len(rest) == 0 {
-		fmt.Fprint(os.Stderr, "HATA: hook adi verilmedi (index | capture-check | recall | flush).\n")
+		fmt.Fprint(os.Stderr, "HATA: hook adi verilmedi (index | capture-check | recall | flush | prompt).\n")
 		return 2
 	}
 	switch rest[0] {
@@ -358,6 +375,8 @@ func runHook(env cli.Env, args []string) int {
 		return cli.HookCaptureCheck(env, repo)
 	case "recall":
 		return cli.HookRecall(env, repo)
+	case "prompt":
+		return cli.HookPrompt(env, repo)
 	case "flush":
 		return cli.HookFlush(env, cli.FlushOptions{
 			Repo: repo, Transcript: transcript, Tool: tool, Reason: reason})

@@ -157,6 +157,37 @@ func TestCheckFullSweep(t *testing.T) {
 	}
 }
 
+// Durum dosyaları (tasks/, sessions/) not değil ama her oturum serbest metin
+// alır: --full taraması onları da kapsar; ham dökümler (.pending) kapsamaz.
+func TestCheckFullSweepsStateFiles(t *testing.T) {
+	mem := validArea(t)
+	writeFile(t, filepath.Join(mem, "tasks", "OPEN.md"), "# acik\n\n- musteri ornek@example.com aranacak\n")
+	writeFile(t, filepath.Join(mem, "sessions", "capture-log.jsonl"), `{"reason":"token=ABCDEF1234567890abcdef"}`+"\n")
+	writeFile(t, filepath.Join(mem, "sessions", ".pending", "claude-1.md"), "ham ornek@example.com\n")
+	if fs, _ := Check(mem, false); containsMsg(fs, "PII") {
+		t.Fatalf("hızlı modda durum dosyası taranmamalı: %v", fs)
+	}
+	byPath := findingsByPath(mustCheck(t, mem, true))
+	if !strings.Contains(strings.Join(byPath["tasks/OPEN.md"], "\n"), "e-posta") {
+		t.Errorf("OPEN.md'deki e-posta yakalanmalı: %v", byPath)
+	}
+	if !strings.Contains(strings.Join(byPath["sessions/capture-log.jsonl"], "\n"), "gizli anahtar") {
+		t.Errorf("capture-log'daki secret yakalanmalı: %v", byPath)
+	}
+	if len(byPath["sessions/.pending/claude-1.md"]) != 0 {
+		t.Errorf("ham döküm taranmamalı: %v", byPath)
+	}
+}
+
+func mustCheck(t *testing.T, mem string, full bool) []Finding {
+	t.Helper()
+	fs, err := Check(mem, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fs
+}
+
 func TestCheckTaskState(t *testing.T) {
 	// OPEN yok → indeks hatası.
 	bare := validArea(t)

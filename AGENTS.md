@@ -12,7 +12,7 @@ Oturum sonunda capture kararı ver: kalıcı bulgu varsa nota yazıp `ctx close 
 yoksa `ctx close --none "<gerekçe>"` — karar vermemek geçersizdir.
 
 <!-- ctx:index:basla -->
-### Hafıza haritası — agent-context · kapsam: current · 3 not
+### Hafıza haritası — agent-context · kapsam: current · 5 not
 
 Bu bir **harita**, notun kendisi değil: ilgili satırı görünce **o notu aç**. Hedefli arama `ctx search "<sorgu>"`; bütün korpusu topluca yükleme.
 Açık işler `.memory/tasks/OPEN.md` · oturum devamı `.memory/sessions/CURRENT.md`.
@@ -20,7 +20,9 @@ Açık işler `.memory/tasks/OPEN.md` · oturum devamı `.memory/sessions/CURREN
 **facts/**
 - `ajan-talimat-dosyalari.md` — AGENTS.md/CLAUDE.md'ye ne girer: modelin koddan çıkaramadığı ve ihlal ettiği kurallar; araç…
 - `hafiza-sistemleri-karsilastirmasi.md` — Basic Memory, mem0, claude-mem, Letta, Graphiti, Serena, Cline, Cursor, Codex ve Claude Code…
+- `saha-gozlemleri.md` — yapit'te tek bir gerçek iş oturumunda hafızanın hangi parçasının iş gördüğü; arama gürültüsü,…
 
 **decisions/**
+- `genel-katman.md` — Proje hafızasına ek olarak config ile bulunan tek bir genel katman (~/.memory, kind:…
 - `hatirlatma-tetigi.md` — Notları bağlama otomatik getiren kanca kullanıcı mesajıyla değil ajanın dokunduğu dosyayla…
 <!-- ctx:index:bitir -->

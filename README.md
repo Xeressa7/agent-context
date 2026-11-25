@@ -7,7 +7,7 @@ benzerleri **kanonik değildir** — yalnız önbellek/adapter'dır. Amaç: harn
 değişince bilginin ölmemesi.
 
 Standart: [`SPEC.md`](SPEC.md) · Sürüm: `VERSION` · Bağımlılık: **yok**
-(Python ≥ 3.10 stdlib · Go tarafında yalnız `x/text`)
+(Go; derlemek için `go`, çalışma zamanında yalnız `x/text`)
 
 ## Kurulum
 
@@ -24,8 +24,8 @@ ctx self-update           # fetch + fast-forward; kirli ağaçta DURUR
 ```
 
 Kurallar: kirli çalışma ağacında güncellenmez (önce commit/stash), derleme
-otomatik yapılmaz — `go build -o bin/ctx.exe ./go/cmd/ctx` (yoksa Python
-sürümü koşar; `ctx doctor` bayatlığı gösterir). Bakımcı sürüm paketi için
+otomatik yapılmaz — `go build -o bin/ctx.bin ./go/cmd/ctx` (Windows'ta `bin/ctx.exe`;
+`ctx doctor` bayatlığı gösterir). Bakımcı sürüm paketi için
 `python scripts/release.py` (zip + SHA-256, `dist/` altına).
 
 Yeni bir projede, proje kökünde:
@@ -50,7 +50,7 @@ harita bloğu + sağlık kontrolü.
 
 **İdempotent ve yıkıcı değildir**: ikinci koşum hiçbir şeyi değiştirmez;
 mevcut kancaların, ilgisiz ayarların ve projenin kendi `core.hooksPath`'inin
-üstüne yazmaz. İkisi de teste bağlı (`tests/test_bootstrap.py`).
+üstüne yazmaz. İkisi de teste bağlı (`go/internal/cli/bootstrap_test.go`).
 
 Skill dosyası şablondan farklıysa (eski sürüm ya da elle değişiklik) bootstrap
 raporlar ve dokunmaz; şablonla ezmek için `ctx bootstrap --project <ad> --update-skills`.
@@ -71,11 +71,14 @@ alias olarak çalışmaya devam eder; yardım metninde görünmez.
 | `ctx migrate` | Eski `lifecycle` alanını `status` + `scope`'a çevirir |
 | `ctx doctor` | Kurulum sağlığı |
 | `ctx init` / `ctx bootstrap` | Yeni proje kurulumu |
+| `ctx bootstrap --global` | Her yerde görünen kişisel hafıza (`~/.memory`, genel katman — SPEC "Genel katman"); cwd'ye yazmaz |
+| `--layer proje\|genel` | `search` · `index` · `validate` · `close`'ta katman seçer; varsayılan birincil katman (proje içinde proje) |
 | `ctx hook index` / `hook capture-check` | SessionStart kancaları (harness çağırır) |
 | `ctx hook flush` | SessionEnd/PreCompact kancası: ham oturum dökümünü `sessions/.pending/`e düşürür |
 | `ctx audit [--top N]` | Geçerli/Tarihçe düzenine geçmesi gereken notları sıralar (salt okunur) |
 | `ctx stale [--all \| --since TARIH] [--weak] [--no-lost]` | Andığı kod nottan sonra değişen (katman 1) ve andığı ad/dosya kodda kalmayan (katman 2, `KAYIP SEMBOL`) notları raporlar; `ctx close` da basar (salt okunur) |
 | `ctx hook recall` | PostToolUse kancası: ajanın okuduğu/değiştirdiği dosyayı anan notları bağlama ekler |
+| `ctx hook prompt` | UserPromptSubmit kancası: yalnız devam sorusunda ("nerede kalmıştık") kişisel kimlik paketini getirir; başka mesajda sessiz |
 | `ctx preferences [--profile normal\\|ekonomik\\|manuel] [--index-budget N]` | Oturum bağlam tercihi: harita bütçesi + otomatik harita |
 
 ## Neden bu tasarım
@@ -159,8 +162,8 @@ Bir vaka değiştirilecekse önce o cümle okunur (bu zorunluluk da testli).
 ## Go geçişi — durum
 
 Kaynaklar `go/` altında, `go.mod` **repo kökünde**. Kökte olmasının tek sebebi
-`embed.go`: `go:embed` kendi dizininin dışına çıkamaz, `templates/` ise Python
-sürümünün de kullandığı yerde duruyor. Modülü yukarı almak import yollarını
+`embed.go`: `go:embed` kendi dizininin dışına çıkamaz, `templates/` ise repo
+kökünde duruyor (emekli Python sürümünden kalma yer). Modülü yukarı almak import yollarını
 değiştirmedi ve şablonları taşıyan tek dosyalık bir binary kazandırdı — ikinci
 bir şablon kopyası tutmak, bu aracın önlemek için var olduğu şeyin ta kendisi
 olurdu.
@@ -169,16 +172,16 @@ olurdu.
 `close` · `init` · `migrate` · `bootstrap` · `preferences` · `self-update`) ve
 oturum kancaları (`ctx hook index` · `ctx hook capture-check` · `ctx hook flush`).
 Go **kanoniktir**: değişiklik oraya yazılır, `go test ./...` güncellenir.
-`bin/ctx.py` (Python) duruyor ama referans değil yedek — silinmesi ayrı bir karar.
+Python sürümü emekli (aşağıda).
 
 ### Tek giriş noktası: `bin/ctx`
 
 Çağıran taraf detaya girmez: `bin/ctx` (ve Windows'ta `bin/ctx.bat`) derlenmiş
-`bin/ctx.exe`'yi koşar. Kancalar, `pre-commit` ve `settings.json` hep
+`bin/ctx.bin`'i (Windows'ta `bin/ctx.exe`) koşar. Kancalar, `pre-commit` ve `settings.json` hep
 sarmalayıcıyı çağırır.
 
 ```sh
-go build -o bin/ctx.exe ./go/cmd/ctx    # kurulumun parçası; binary repoda durmaz (gitignore)
+go build -o bin/ctx.bin ./go/cmd/ctx    # kurulumun parçası (Windows: bin/ctx.exe); binary repoda durmaz (gitignore)
 ```
 
 **Kancayı KABUK üzerinden çalıştırmayan bir ana makine `ctx.exe`'yi doğrudan
@@ -207,7 +210,7 @@ bağımsız davranış sözleşmesi).
 
 ```sh
 go test ./...                          # vektörler + komutlar (kökten)
-go build -o bin/ctx.exe ./go/cmd/ctx    # tek dosya binary (şablonlar gömülü)
+go build -o bin/ctx.bin ./go/cmd/ctx    # tek dosya binary, şablonlar gömülü (Windows: bin/ctx.exe)
 ```
 
 > Vektör dosyalarını düzenledikten sonra `go test -count=1` — vektörler Go

@@ -232,6 +232,7 @@ type ValidateOptions struct {
 	Repo   string
 	Memory string // direct path, skipping the manifest search (for pre-commit)
 	Full   bool   // also run the PII/secret sweep
+	Layer  string
 }
 
 // Validate runs the engine and prints the report.
@@ -255,7 +256,7 @@ func Validate(env Env, opts ValidateOptions) int {
 			return 2
 		}
 	} else {
-		ctx, err := store.LoadContext(opts.Repo)
+		ctx, err := store.LoadLayer(opts.Repo, opts.Layer)
 		if err != nil {
 			env.printf("HATA: %s.\n", err) // stdout — bkz. search.go
 			return 2
@@ -324,6 +325,11 @@ func Validate(env Env, opts ValidateOptions) int {
 // Check is the engine itself: it returns findings in a fixed order (walk order,
 // then check order within a note) so two runs — and two implementations — print
 // identical reports.
+// checkNow is the clock review-due measures against. A variable so tests can
+// pin it: fixtures carry fixed `updated:` dates, and against the wall clock
+// they turn into review-due warnings once enough days pass.
+var checkNow = time.Now
+
 func Check(memory string, full bool) ([]Finding, error) {
 	config := store.MemoryConfig(memory)
 	patterns := piiPatterns(config.List("pii_profiles"))
@@ -339,7 +345,7 @@ func Check(memory string, full bool) ([]Finding, error) {
 		stems[strings.TrimSuffix(filepath.Base(n.Rel), filepath.Ext(n.Rel))] = true
 	}
 	titles := map[string]string{}
-	today := time.Now()
+	today := checkNow()
 
 	findings := taskStateFindings(memory)
 	findings = append(findings, currentTourFindings(memory)...)
@@ -443,7 +449,53 @@ func Check(memory string, full bool) ([]Finding, error) {
 		}
 	}
 	findings = append(findings, stateHygieneFindings(memory, stems)...)
+	if full {
+		findings = append(findings, stateFileSweep(memory, patterns)...)
+	}
 	return findings, nil
+}
+
+// stateFileSweep runs the --full PII/secret sweep over the state files, which
+// LoadNotes skips: tasks/ (OPEN.md and task files) and the top level of
+// sessions/ (CURRENT.md, capture-log.jsonl). They are free text written every
+// session — the likeliest place for a name, phone number or pasted token — and
+// were never scanned (found 2026-11-25). Raw digests under sessions/.pending
+// are not swept: they are gitignored transcripts, pruned unread.
+func stateFileSweep(memory string, patterns []piiPattern) []Finding {
+	var files []string
+	_ = filepath.WalkDir(filepath.Join(memory, "tasks"), func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".md") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	if entries, err := os.ReadDir(filepath.Join(memory, "sessions")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && (strings.HasSuffix(e.Name(), ".md") || strings.HasSuffix(e.Name(), ".jsonl")) {
+				files = append(files, filepath.Join(memory, "sessions", e.Name()))
+			}
+		}
+	}
+	sort.Strings(files)
+	var out []Finding
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		text := string(raw)
+		rel, _ := filepath.Rel(memory, f)
+		rel = filepath.ToSlash(rel)
+		for _, m := range secretPattern.FindAllStringSubmatch(text, -1) {
+			out = append(out, Finding{"hata", rel, "deger atanmis gizli anahtar gorunumu: " + m[1] + "=***"})
+		}
+		for _, p := range patterns {
+			if p.match(text) {
+				out = append(out, Finding{"hata", rel, "olasi PII: " + p.name})
+			}
+		}
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- PII

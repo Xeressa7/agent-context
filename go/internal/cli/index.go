@@ -41,6 +41,7 @@ type IndexOptions struct {
 	All   bool
 	Write bool // refresh the marked block in the target files
 	Check bool // report stale blocks without writing
+	Layer string
 }
 
 // shorten squeezes whitespace and clips to a word boundary.
@@ -141,7 +142,7 @@ func indexBodyLimited(ctx store.Context, all bool, limit int) (string, error) {
 	groups := map[string][]string{}
 	count, elsewhere := 0, 0
 	for _, n := range notes {
-		if !all && !core.Visible(n.FrontMatter, scope, false) {
+		if !all && (!core.Visible(n.FrontMatter, scope, false) || core.Private(n.FrontMatter)) {
 			continue
 		}
 		if !core.ComponentsMatch(n.FrontMatter, components) {
@@ -226,7 +227,7 @@ func indexComponentsOn(m store.Manifest) bool {
 
 // Index prints the map, or refreshes it inside the target files.
 func Index(env Env, opts IndexOptions) int {
-	ctx, err := store.LoadContext(opts.Repo)
+	ctx, err := store.LoadLayer(opts.Repo, opts.Layer)
 	if err != nil {
 		env.printf("HATA: %s.\n", err) // stdout — bkz. search.go
 		return 2
@@ -278,7 +279,12 @@ func ConsumerManifests(ctx store.Context) []string {
 		seen[abs] = true
 		out = append(out, abs)
 	}
-	add(ctx.ManifestPath)
+	if ctx.ManifestPath != "" {
+		add(ctx.ManifestPath)
+	}
+	if ctx.Personal {
+		return out // a personal memory has no consumer repos
+	}
 	for _, rel := range store.MemoryConfig(ctx.MemoryPath).List("consumers") {
 		add(filepath.Join(ctx.MemoryPath, filepath.FromSlash(rel), store.ManifestName))
 	}
@@ -299,14 +305,9 @@ func consumerContext(manifestPath string) (store.Context, error) {
 	if rel == "" {
 		return store.Context{}, errNoMemoryPath
 	}
-	memory := rel
-	if !filepath.IsAbs(memory) {
-		memory = filepath.Join(filepath.Dir(manifestPath), filepath.FromSlash(rel))
-	}
-	if abs, err := filepath.Abs(memory); err == nil {
-		memory = abs
-	}
-	return store.Context{ManifestPath: manifestPath, Data: data, MemoryPath: memory}, nil
+	memory := store.MemoryPathFor(manifestPath, rel)
+	return store.Context{ManifestPath: manifestPath, Data: data, MemoryPath: memory,
+		Layer: store.LayerProject, Personal: store.IsPersonal(memory)}, nil
 }
 
 var errNoMemoryPath = errors.New("memory_path yok")
@@ -405,6 +406,12 @@ func writeGenerated(ctx store.Context, target, body string) error {
 // target need not be AGENTS.md: any file carrying the marked block — a Cursor
 // rule, copilot-instructions.md — can be a consumer.
 func IndexTargets(ctx store.Context) []string {
+	// The global layer has no manifest and so no repo to hold a map file: its
+	// map reaches sessions through the hook only. Without this guard the base
+	// below would be "." and a refresh would write into the working directory.
+	if ctx.ManifestPath == "" {
+		return nil
+	}
 	names := ctx.Data.List("index_targets")
 	if len(names) == 0 {
 		names = []string{"AGENTS.md"}

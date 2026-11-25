@@ -89,6 +89,11 @@ func Stale(env Env, opts StaleOptions) int {
 		env.printf("HATA: %s.\n", err)
 		return 2
 	}
+	if ctx.Personal {
+		env.printf("kisisel hafiza (%s): karsilastirilacak kod yok — stale kontrolu kapali.\n",
+			store.TildePath(ctx.MemoryPath))
+		return 0
+	}
 	repo := opts.Repo
 	if repo == "" {
 		if wd, err := os.Getwd(); err == nil {

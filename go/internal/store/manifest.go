@@ -5,6 +5,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -162,15 +163,42 @@ func FindManifest(start string) string {
 // Context is a resolved manifest: where it was found, what it said, and the
 // absolute path to the memory it points at.
 type Context struct {
-	ManifestPath string
+	ManifestPath string // "" for the global layer: it has no manifest
 	Data         Manifest
 	MemoryPath   string
+	Layer        string // LayerProject | LayerGlobal
+	// Personal is `kind: personal` on the memory: no code to go stale
+	// against, no consumers, no scope, no code-dirtiness capture gate.
+	Personal bool
 }
 
-// LoadContext resolves the manifest for a starting directory ("" means the
-// working directory). Both failures are user errors, not internal ones, so they
-// carry the message the CLI prints.
+// LoadContext resolves the PRIMARY layer for a starting directory ("" means
+// the working directory): the nearest manifest's memory, or — when there is no
+// manifest above — the global layer. A manifest that points at the global
+// memory itself (the pre-layer `~/context.yaml` fallback) resolves to the
+// global layer too, so one memory never has two personalities.
+//
+// Both failures are user errors, not internal ones, so they carry the message
+// the CLI prints.
 func LoadContext(start string) (Context, error) {
+	ctx, err := loadProject(start)
+	var none noManifestError
+	if errors.As(err, &none) {
+		if g, ok := GlobalContext(); ok {
+			return g, nil
+		}
+	}
+	return ctx, err
+}
+
+// noManifestError keeps the message the CLI prints unchanged while letting
+// LoadContext tell "no manifest" from "broken manifest".
+type noManifestError struct{ msg string }
+
+func (e noManifestError) Error() string { return e.msg }
+
+// loadProject is the manifest walk alone.
+func loadProject(start string) (Context, error) {
 	if start == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -180,7 +208,7 @@ func LoadContext(start string) (Context, error) {
 	}
 	path := FindManifest(start)
 	if path == "" {
-		return Context{}, fmt.Errorf("%s bulunamadi (%s'den yukari arandi)", ManifestName, start)
+		return Context{}, noManifestError{fmt.Sprintf("%s bulunamadi (%s'den yukari arandi)", ManifestName, start)}
 	}
 	data, err := ReadManifest(path)
 	if err != nil {
@@ -190,15 +218,27 @@ func LoadContext(start string) (Context, error) {
 	if rel == "" {
 		return Context{}, fmt.Errorf("%s icinde memory_path yok", path)
 	}
-	memory := rel
+	memory := MemoryPathFor(path, rel)
+	if g, ok := GlobalContext(); ok && strings.EqualFold(g.MemoryPath, memory) {
+		return g, nil
+	}
+	return Context{ManifestPath: path, Data: data, MemoryPath: memory,
+		Layer: LayerProject, Personal: IsPersonal(memory)}, nil
+}
+
+// MemoryPathFor resolves a manifest's memory_path: absolute as written,
+// relative to the manifest's directory otherwise. ONE place, because doctor
+// rebuilt it with a bare Join and turned an absolute memory_path into
+// "<manifest dir>/<absolute path>" (found 2026-11-25).
+func MemoryPathFor(manifestPath, rel string) string {
+	memory := filepath.FromSlash(rel)
 	if !filepath.IsAbs(memory) {
-		memory = filepath.Join(filepath.Dir(path), rel)
+		memory = filepath.Join(filepath.Dir(manifestPath), memory)
 	}
-	memory, err = filepath.Abs(memory)
-	if err != nil {
-		return Context{}, err
+	if abs, err := filepath.Abs(memory); err == nil {
+		return abs
 	}
-	return Context{ManifestPath: path, Data: data, MemoryPath: memory}, nil
+	return memory
 }
 
 // Truthy reports whether an entry would be truthy in Python: a missing key, an

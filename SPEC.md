@@ -446,7 +446,7 @@ Bayrak adları İngilizcedir (`--write`, `--dry-run`, `--check`, `--full`, `--no
 `settings.json`'ındaki eski kanca kayıtları bozulmaz, `bootstrap` yeniden koşunca
 yerinde İngilizce bayraklıya çevrilir.
 
-İki sert söz — ikisi de teste bağlıdır (`tests/test_bootstrap.py`):
+İki sert söz — ikisi de teste bağlıdır (`go/internal/cli/bootstrap_test.go`):
 
 - **İdempotent:** ikinci koşum hiçbir şeyi değiştirmez.
 - **Yıkıcı değil:** `settings.json`'daki kullanıcı kancaları ve ilgisiz ayarlar
@@ -469,6 +469,7 @@ review_days:   90                       # `current` notun gözden geçirme aral�
 closed_markers: [KAPANDI]               # projeye özgü "iş bitti" sözcükleri
 open_row_max_chars: 300                 # OPEN.md hücre sınırı (0 = kapalı)
 consumers:     [.., ../sunucu]          # hafızayı okuyan repolar (HAFIZAYA göreli)
+kind:          personal                 # genel (kişisel) katman — bkz. "Genel katman"
 ```
 
 Dosya yoksa güvenli varsayılanlar geçerlidir: yalnız `tasks/` + `sessions/` atlanır,
@@ -486,6 +487,85 @@ profilsiz koşarsa yanlış alarm üretir, hiç koşmazsa gerçek PII kaçar.
 düşürülmesi + `casefold()`. Böylece `şablon`/`sablon`, `crèche`/`creche`,
 `Łódź`/`lodz` aynı anahtara düşer. `.lower()` tek başına **kullanılmaz** —
 `"İ".lower()` iki karakter (`i` + U+0307) üretir ve arama sessizce eşleşmez.
+
+## Genel katman — her yerde görünen kişisel hafıza
+
+Proje hafızası "bu ürün hakkında ne biliyoruz"dur; kullanıcıyı, makinesini ve proje
+dışı işleri tanımaz. Bunlar **genel katmanda** yaşar: kullanıcı başına tek bir
+hafıza, her oturumda görünür.
+
+**Bulunuş:** `${XDG_CONFIG_HOME:-~/.config}/agent-context/config.yaml` →
+`global_memory: ~/.memory` (`~` açılır). `CTX_GLOBAL=off` katmanı kapatır,
+`CTX_GLOBAL=<yol>` config'i geçersiz kılar (testler ve CI bunu kullanır). Genel
+katmanın manifesti yoktur; ayarları aynı config'tedir (`index_budget`,
+`index_style`, `auto_index`, `auto_recall`).
+
+**Nitelik:** hafızanın kendi `ctx.yaml`'ında `kind: personal`. Kişisel hafızada
+karşılaştırılacak kod yoktur: stale/kayıp sembol kontrolü, kod durumu capture
+kapısı, consumers ve scope zorunluluğu **kapalıdır**.
+
+**Katmanlar:** bir oturum en çok iki katman görür. Birincil = en yakın
+`context.yaml`'ın hafızası; manifest yoksa genel katman. Proje oturumunda genel
+katman **yalnız bir referanstır** — proje oturumları kişisel bilgi için bedel ödemez:
+
+| | Proje oturumu | Proje dışı oturum |
+|---|---|---|
+| Harita kancası | proje haritası ("kanonik") + `KISISEL KURALLAR` (genel + bu projeye etiketli; 1.500 karakter tavan) + tek satır `KISISEL KATMAN` referansı | kimlik paketi + tek harita: `KISISEL HAFIZA HARITASI` |
+| `ctx search` | yalnız proje; sonuç yoksa `--layer genel` ipucu | kişisel sonuçlar, `~/.memory/...` yollarıyla |
+| Dosya hatırlatması | proje notları (en çok 2) + kişisel katmandan en çok 1 (yalnız makine dosyasının tam yolu) | kişisel |
+| Capture kapısı / ham döküm | yalnız proje | kapı yok; döküm kişisel hafızaya |
+
+Kişisel katmanda hatırlatma **yalnız tam yolla** eşleşir: notta backtick içinde
+mutlak ya da `~/` ile yazılmış yol (`~/.zshrc`, `/etc/sane.d/airscan.conf`) —
+uzantısız ve nokta dosyaları dahil. Yalnız-ad eşleşmesi yoktur; kişisel bir notun
+andığı `config.yaml` her projenin `config.yaml`'ında tetiklenmemelidir.
+
+**Yazma kuralı:** proje bilgisi projenin hafızasına, kullanıcı/makine bilgisi genel
+katmana. Proje içinden kişisel not: `ctx close --layer genel --note <yol>`
+(`~/.memory/...` biçimi de kabul edilir). `--layer proje|genel` `search`, `index`,
+`validate`, `close`'ta tek katmanı seçer; `search` varsayılan olarak yalnız birincil
+katmanı arar.
+
+**Projeye özel:** `context.yaml` → `global_layer: off` referansı da kaldırır;
+`global_layer: full` kişisel haritayı (yalnız adlar, 2.000 karakter tavan) o projeye
+geri getirir.
+
+**Kurulum:** `ctx bootstrap --global [--memory-path ~/.memory] [--project kisisel]`
+— iskelet + `kind: personal` + `.gitignore` + config + kancalar + kalite kapısı.
+Çalışma dizinine **hiçbir şey yazmaz**: `AGENTS.md`/`CLAUDE.md` (Claude üst
+dizinlerin `CLAUDE.md`'sini de yükler; `$HOME`'a yazılan yönlendirici her proje
+oturumuna sızar), consumer kaydı, `.gitignore` satırı, skill (kullanıcı düzeyi
+skill aynı adlı proje skill'ini gölgeler). Var olan farklı bir `global_memory`
+ezilmez.
+
+**Kimlik paketi — `<genel hafıza>/profil/`:** kullanıcının konu olduğu yerde gelir —
+proje dışı oturumun başında ve **her yerde** bir devam sorusunda ("nerede kalmıştık",
+"beni hatırlıyor musun", "where were we"; `ctx hook prompt`, UserPromptSubmit). Proje
+oturumunun başında yalnız `Kurallar.md` gelir (kurallar her oturumda geçerlidir; okunmamış
+kurala uyulamaz); kimlik, kartlar ve konular devam sorusu sorulunca gelir. Sıradan
+mesajda kanca hiçbir şey basmaz.
+
+| Dosya | Enjekte edilen | Asgari pay |
+|---|---|---|
+| `Kimlik.md` | tamamı | %8 |
+| `Kurallar.md` | `[kapsam: <proje>]` etiketli satırlar yalnız o projede; etiketsiz ve `[kapsam: genel]` her yerde; kırpılırsa baş + son | %40 |
+| `Son-Oturum.md` | yalnız en üstteki (en yeni) kart | %15 |
+| `Konular.md` | yalnız `###` başlık + `**Durum:**` + `**Sonraki adım:**` satırları | %12 |
+
+Bütçe 5.000 karakter (Claude Code 10.000 karakterin üstünü dosyaya döker). Sığmazsa her
+dosya önce asgari payını, artan bütçe öncelik sırasıyla (Kimlik → Kurallar → Son oturum →
+Konular) karşılanmamış ihtiyaca gider; kırpma `[... kirpildi (n/m karakter) — tam metin:
+<yol>]` ile açıkça işaretlenir. Başlık `oturum=<8 karakter>; simdi=<yerel saat>` verir:
+ajan tarihi tahmin etmez. Paket boşsa proje dışı oturum ajandan en çok 3 kısa tanışma
+sorusu ister. `profil/` not değildir (`skip_dirs: [profil]`): haritada görünmez, ajan
+dosyaları yerinde düzenler (yazma kuralları kişisel hafızanın README'sinde).
+
+**Gizlilik:** `visibility: private` (ya da `ozel`/`gizli`) not otomatik bağlama —
+harita ve dosya hatırlatması — hiç girmez; yalnız açık `ctx search` bulur. Her iki
+katmanda geçerlidir.
+
+**Eski yedek düzen:** genel hafızayı gösteren bir `context.yaml` (ör. `~/context.yaml`)
+genel katman olarak çözülür ve `ctx doctor` silinebilir diye uyarır.
 
 ## Davranış sözleşmesi
 

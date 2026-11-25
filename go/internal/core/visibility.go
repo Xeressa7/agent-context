@@ -79,6 +79,17 @@ func Visible(fm map[string]string, repoScope []string, includeArchived bool) boo
 	return intersects(noteScope, repoScope)
 }
 
+// Private reports `visibility: private`: the note never enters AUTOMATIC
+// context (the always-loaded map, file recall). An explicit search still finds
+// it — asking is a decision, injection is not.
+func Private(fm map[string]string) bool {
+	switch Fold(strings.TrimSpace(fm["visibility"])) {
+	case "private", "ozel", "gizli":
+		return true
+	}
+	return false
+}
+
 // ComponentsMatch reports whether a note belongs on a repo's MAP by component.
 //
 // Same rule as scope, applied to a different axis: a note without components

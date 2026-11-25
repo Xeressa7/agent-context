@@ -42,6 +42,9 @@ var hookEntries = []hookEntry{
 	// A file the agent reads or edits brings the notes that name it. Only the
 	// file tools: a matcher-less PostToolUse would spawn ctx on every Bash call.
 	{"PostToolUse", "recall", "", "Hafiza taraniyor...", 10, recallMatcher},
+	// Silent unless the user asks a continuity question; then the identity
+	// package of the personal layer comes in (paid only when asked).
+	{"UserPromptSubmit", "prompt", "", "", 10, ""},
 }
 
 const recallMatcher = "Read|Edit|MultiEdit|Write|NotebookEdit"
@@ -245,7 +248,9 @@ func installHooks(write bool) []string {
 			entry.Set("command", want)
 			entry.Set("shell", "bash")
 			entry.Set("timeout", json.Number(itoa(hook.timeout)))
-			entry.Set("statusMessage", hook.message)
+			if hook.message != "" { // a per-prompt hook shows no spinner text
+				entry.Set("statusMessage", hook.message)
+			}
 			list = append(list, entry)
 			changed = true
 			report = append(report, "+ settings.json["+hook.event+"]: "+root+" eklendi")

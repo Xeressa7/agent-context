@@ -40,6 +40,18 @@ func Doctor(env Env, repo string) int {
 		start = wd
 	}
 	manifestPath := store.FindManifest(start)
+	if g, ok := store.GlobalContext(); ok {
+		legacy := ""
+		if manifestPath != "" {
+			if data, err := store.ReadManifest(manifestPath); err == nil &&
+				strings.EqualFold(store.MemoryPathFor(manifestPath, data.Str("memory_path")), g.MemoryPath) {
+				legacy = manifestPath
+			}
+		}
+		if manifestPath == "" || legacy != "" {
+			return doctorGlobal(env, g, legacy)
+		}
+	}
 	if manifestPath == "" {
 		check(false, "context.yaml bulundu (None)")
 		return 1
@@ -63,10 +75,7 @@ func Doctor(env Env, repo string) int {
 		check(len(store.RepoScope(data)) > 0, "context.yaml · scope: "+data.Repr("scope"))
 	}
 
-	memory := filepath.Join(filepath.Dir(manifestPath), filepath.FromSlash(data.Str("memory_path")))
-	if abs, err := filepath.Abs(memory); err == nil {
-		memory = abs
-	}
+	memory := store.MemoryPathFor(manifestPath, data.Str("memory_path"))
 	info, err := os.Stat(memory)
 	isDir := err == nil && info.IsDir()
 	check(isDir, "memory_path erisilebilir ("+memory+")")
@@ -116,6 +125,9 @@ func Doctor(env Env, repo string) int {
 	// that can say so.
 	for _, line := range staleBinary() {
 		warns = append(warns, Finding{"uyari", "bin/ctx", line})
+	}
+	if isDir && !pendingIgnored(memory) {
+		warns = append(warns, pendingIgnoreWarning)
 	}
 
 	// A stale block means the harness-less tools (Codex/Cursor) are reading an
@@ -178,6 +190,112 @@ func Doctor(env Env, repo string) int {
 		}
 	}
 	return failed
+}
+
+// doctorGlobal audits the global layer when it is the primary one: no
+// manifest, so no scope/consumer/map-file checks — config, memory, structure.
+func doctorGlobal(env Env, g store.Context, legacy string) int {
+	failed := 0
+	check := func(ok bool, text string) {
+		mark := "✗ "
+		if ok {
+			mark = "✓ "
+		}
+		env.printf("%s%s\n", mark, text)
+		if !ok {
+			failed = 1
+		}
+	}
+	source := store.TildePath(store.GlobalConfigPath())
+	if v, ok := os.LookupEnv("CTX_GLOBAL"); ok && strings.TrimSpace(v) != "" {
+		source = "CTX_GLOBAL"
+	}
+	check(true, "genel katman ("+source+") → "+store.TildePath(g.MemoryPath))
+	check(g.Personal, "ctx.yaml · kind: personal")
+	readme, err := os.Stat(filepath.Join(g.MemoryPath, "README.md"))
+	check(err == nil && !readme.IsDir(), "memory/README.md var")
+
+	count := 0
+	if notes, err := store.WalkNotes(g.MemoryPath); err == nil {
+		count = len(notes)
+	}
+	var errs, warns []Finding
+	if findings, err := Check(g.MemoryPath, false); err == nil {
+		for _, f := range findings {
+			if f.Level == "hata" {
+				errs = append(errs, f)
+			} else {
+				warns = append(warns, f)
+			}
+		}
+	}
+	summary := itoa(count) + " not yapisal dogrulamadan gecti"
+	if len(errs) > 0 {
+		summary += " — " + itoa(len(errs)) + " HATA"
+	}
+	check(len(errs) == 0, summary)
+	for i, f := range errs {
+		if i == 5 {
+			env.printf("    (+%d hata daha — 'ctx validate' ile tamamini gor)\n", len(errs)-5)
+			break
+		}
+		env.printf("    ✗ %s · %s\n", f.Path, f.Msg)
+	}
+	openFile, err := os.Stat(filepath.Join(g.MemoryPath, "tasks", "OPEN.md"))
+	check(err == nil && !openFile.IsDir(), "tasks/OPEN.md var")
+	current, err := os.Stat(filepath.Join(g.MemoryPath, "sessions", "CURRENT.md"))
+	check(err == nil && !current.IsDir(), "sessions/CURRENT.md var")
+
+	for _, line := range staleBinary() {
+		warns = append(warns, Finding{"uyari", "bin/ctx", line})
+	}
+	if !pendingIgnored(g.MemoryPath) {
+		warns = append(warns, pendingIgnoreWarning)
+	}
+	if legacy != "" {
+		warns = append(warns, Finding{"uyari", store.TildePath(legacy),
+			"genel hafizayi gosteren eski yedek manifest — genel katman artik config'ten " +
+				"bulunuyor; bu dosya (ve yanindaki uretilmis AGENTS.md) silinebilir"})
+	}
+	if len(store.MemoryConfig(g.MemoryPath).List("consumers")) > 0 {
+		warns = append(warns, Finding{"uyari", "ctx.yaml",
+			"kisisel hafizada consumers anlamsiz — satir silinebilir"})
+	}
+	if !autoIndexOn(g.Data) {
+		warns = append(warns, Finding{"uyari", "config.yaml",
+			"otomatik harita kapalı (auto_index: false) — oturumlar haritasız açılır"})
+	}
+	if len(warns) > 0 {
+		env.printf("\n%d uyari (cikis kodunu etkilemez):\n", len(warns))
+		for i, w := range warns {
+			if i == 8 {
+				env.printf("  (+%d uyari daha)\n", len(warns)-8)
+				break
+			}
+			env.printf("  ⚠ %s · %s\n", w.Path, w.Msg)
+		}
+	}
+	return failed
+}
+
+var pendingIgnoreWarning = Finding{"uyari", ".gitignore",
+	"sessions/.pending/ git disi degil — ham oturum dokumleri commit'lenebilir " +
+		"(hafizanin .gitignore'una `sessions/.pending/` ekleyin)"}
+
+// pendingIgnored reports whether the memory's .gitignore keeps the raw session
+// digests out of git. Memories scaffolded before 2026-11-25 had no .gitignore.
+func pendingIgnored(memory string) bool {
+	raw, err := os.ReadFile(filepath.Join(memory, ".gitignore"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		l := strings.Trim(strings.TrimSpace(line), "/")
+		if l == "sessions/.pending" || l == ".pending" || l == "sessions" {
+			return true
+		}
+	}
+	return false
 }
 
 // staleBinary reports whether the compiled ctx is older than its sources.

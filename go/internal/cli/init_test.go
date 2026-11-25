@@ -37,6 +37,9 @@ func TestInitScaffolds(t *testing.T) {
 			t.Errorf("hafıza %s kurulmadı: %v", d, err)
 		}
 	}
+	if got := readFile(t, filepath.Join(root, ".memory", ".gitignore")); !strings.Contains(got, "sessions/.pending/") {
+		t.Errorf("hafıza .gitignore ham dökümleri dışarıda tutmalı:\n%s", got)
+	}
 	if got := readFile(t, filepath.Join(root, "context.yaml")); !strings.Contains(got, "memory_path: .memory") {
 		t.Errorf("context.yaml memory_path .memory olmalı:\n%s", got)
 	}
