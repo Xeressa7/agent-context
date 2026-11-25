@@ -78,7 +78,9 @@ alias olarak çalışmaya devam eder; yardım metninde görünmez.
 | `ctx audit [--top N]` | Geçerli/Tarihçe düzenine geçmesi gereken notları sıralar (salt okunur) |
 | `ctx stale [--all \| --since TARIH] [--weak] [--no-lost]` | Andığı kod nottan sonra değişen (katman 1) ve andığı ad/dosya kodda kalmayan (katman 2, `KAYIP SEMBOL`) notları raporlar; `ctx close` da basar (salt okunur) |
 | `ctx hook recall` | PostToolUse kancası: ajanın okuduğu/değiştirdiği dosyayı anan notları bağlama ekler |
-| `ctx hook prompt` | UserPromptSubmit kancası: yalnız devam sorusunda ("nerede kalmıştık") kişisel kimlik paketini getirir; başka mesajda sessiz |
+| `ctx hook prompt` | UserPromptSubmit kancası: yalnız devam sorusunda ("nerede kalmıştık") `ctx recap` cevabını getirir, oturum başına bir kez; başka mesajda sessiz |
+| `ctx recap` | Devam sorusu cevabı: proje içinde önce projenin `CURRENT.md`'si, sonra kişisel kimlik paketi |
+| `ctx rule "kural — gerekçe"` | Kişisel kurala ekler; `~/.claude/CLAUDE.md` importuyla her oturumda ve alt ajanda geçerli |
 | `ctx preferences [--profile normal\\|ekonomik\\|manuel] [--index-budget N]` | Oturum bağlam tercihi: harita bütçesi + otomatik harita |
 
 ## Neden bu tasarım

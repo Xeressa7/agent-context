@@ -53,20 +53,55 @@ func hookOutputFor(event, context string) (string, error) {
 // the harness-less tools and this one never disagree.
 func HookIndex(env Env, repo string) int {
 	payload := readHookPayload(env)
+	// On resume the transcript already holds the first injection; a second
+	// ~9K copy is pure cost. (startup, clear and compact do need it: after a
+	// compaction earlier hook output survives only as a summary.)
+	if payload.Source == "resume" {
+		return 0
+	}
 	layers := store.Layers(repo)
 	if len(layers) == 0 {
 		return 0 // no memory in this project and no global layer: silence
 	}
-	var sections []string
 	primary := layers[0]
-	// Outside a project the user IS the subject: the identity package leads.
+
+	// Everything that is not the primary map is rendered first, so the map —
+	// the only part that can shrink — gets what is left of the envelope.
+	var lead, tail []string
 	if primary.Layer == store.LayerGlobal {
-		if block := ProfileBlock(primary, "", payload.SessionID, profileBudget, true); block != "" {
-			sections = append(sections, block)
+		// Outside a project the user IS the subject: the identity package leads.
+		if block := ProfileBlock(primary, payload.SessionID, profileBudget, true); block != "" {
+			lead = append(lead, block)
 		}
 	}
+	for _, g := range layers[1:] {
+		if !autoIndexOn(g.Data) {
+			continue
+		}
+		// In a project session the personal layer is a REFERENCE, not content
+		// (owner's call 2026-11-25: "maliyetsiz saglamamiz lazim"); the user's
+		// rules come through ~/.claude/CLAUDE.md, not through here.
+		if !strings.EqualFold(strings.TrimSpace(primary.Data.Str("global_layer")), "full") {
+			tail = append(tail, globalReferenceText(g))
+			continue
+		}
+		if g.Data.Str("index_style") == "" {
+			g.Data = withField(g.Data, "index_style", "adlar")
+		}
+		if body := layerMap(g, g.Data.Int("index_budget", globalIndexBudget)); body != "" {
+			tail = append(tail, globalSecondaryText(g, body))
+		}
+	}
+
+	var sections []string
+	sections = append(sections, lead...)
 	if autoIndexOn(primary.Data) {
-		if body := layerMap(primary, indexBudgetFor(primary.Data)); body != "" {
+		used := envelopeOverhead
+		for _, t := range append(append([]string{}, lead...), tail...) {
+			used += len([]rune(t)) + len(sectionSep)
+		}
+		budget := min(indexBudgetFor(primary.Data), envelopeBudget-used)
+		if body := layerMap(primary, budget); body != "" {
 			if primary.Personal {
 				sections = append(sections, personalPrimaryText(primary, body))
 			} else {
@@ -74,40 +109,45 @@ func HookIndex(env Env, repo string) int {
 			}
 		}
 	}
-	for _, g := range layers[1:] {
-		// The user's rules hold in every session; the rest of the personal
-		// layer is not paid for (owner's call, 2026-11-25).
-		if rules := ProjectRulesBlock(g, primary.Data.Str("project")); rules != "" {
-			sections = append(sections, rules)
-		}
-		if !autoIndexOn(g.Data) {
-			continue
-		}
-		// In a project session the personal layer is a REFERENCE, not a map:
-		// every project session would otherwise pay for notes about the user's
-		// scanner and RDP setup (the owner's call, 2026-11-25: "bir referans
-		// yetmez mi — maliyetsiz saglamamiz lazim"). `global_layer: full` opts
-		// back into the map.
-		if !strings.EqualFold(strings.TrimSpace(layers[0].Data.Str("global_layer")), "full") {
-			sections = append(sections, globalReferenceText(g))
-			continue
-		}
-		if g.Data.Str("index_style") == "" {
-			g.Data = withField(g.Data, "index_style", "adlar")
-		}
-		if body := layerMap(g, g.Data.Int("index_budget", globalIndexBudget)); body != "" {
-			sections = append(sections, globalSecondaryText(g, body))
-		}
-	}
+	sections = append(sections, tail...)
 	if len(sections) == 0 {
 		return 0 // manuel profil: oturum haritasız açılır
 	}
-	out, err := hookOutput(strings.Join(sections, "\n\n---\n\n"))
+	out, err := hookOutput(fitEnvelope(strings.Join(sections, sectionSep)))
 	if err != nil {
 		return 0
 	}
 	env.printf("%s\n", out)
 	return 0
+}
+
+// envelopeBudget caps the WHOLE SessionStart injection. Claude Code saves an
+// additionalContext over 10,000 characters to a file and shows the model a
+// 2,000-character preview without asking it to read the file — the rest is
+// silently gone. Measured 2026-11-25: yapit's session start was 9,725
+// characters and growing ~2 notes a day, because the 16,000 map budget alone
+// exceeded the cap and everything else was appended after it.
+const envelopeBudget = 9000
+
+// envelopeOverhead is what the map's own framing text adds around its body.
+const envelopeOverhead = 600
+
+const sectionSep = "\n\n---\n\n"
+
+// fitEnvelope is the last guard: if the map could not shrink enough (names
+// alone over budget), the text is cut at a line boundary with a marker
+// rather than letting the harness truncate it silently.
+func fitEnvelope(text string) string {
+	r := []rune(text)
+	if len(r) <= envelopeBudget+500 {
+		return text
+	}
+	cut := string(r[:envelopeBudget])
+	if i := strings.LastIndex(cut, "\n"); i > 0 {
+		cut = cut[:i]
+	}
+	return cut + "\n\n[... baglam tavani (" + itoa(envelopeBudget) + " karakter) asildi, kesildi — " +
+		"tam harita `ctx index`, arama `ctx search`]"
 }
 
 // globalIndexBudget caps the global layer's map INSIDE a project session. It is
@@ -161,9 +201,11 @@ func personalPrimaryText(ctx store.Context, body string) string {
 // globalReferenceText is the whole personal layer in a project session: one
 // line saying it exists and how to reach it.
 func globalReferenceText(ctx store.Context) string {
-	return "KISISEL KATMAN `" + store.TildePath(ctx.MemoryPath) + "` (kullanici/makine bilgisi, kimlik `" +
-		profileDir + "/`; bu oturuma yuklenmedi). Gerekirse `ctx search --layer genel \"<sorgu>\"`; " +
-		"kisisel bulgu `ctx close --layer genel --note <yol>`."
+	mem := store.TildePath(ctx.MemoryPath)
+	return "KISISEL KATMAN `" + mem + "` (kullanici/makine bilgisi; bu oturuma yuklenmedi). " +
+		"Devam ya da kimlik sorusunda (\"nerede kalmistik\", \"beni taniyor musun\") `ctx recap`. " +
+		"Kisisel arama `ctx search --layer genel \"<sorgu>\"`; kullanici kalici duzeltme yaparsa " +
+		"`ctx rule \"kural — gerekce\"`; kisisel not kapanisi `ctx close --note " + mem + "/<yol>`."
 }
 
 // hookPayload is the part of the harness's stdin JSON the hooks use.
@@ -171,6 +213,7 @@ type hookPayload struct {
 	SessionID string `json:"session_id"`
 	Cwd       string `json:"cwd"`
 	Prompt    string `json:"prompt"`
+	Source    string `json:"source"` // SessionStart: startup | resume | clear | compact
 }
 
 // readHookPayload reads the hook's stdin JSON. A terminal is never read: a
@@ -191,40 +234,38 @@ func readHookPayload(env Env) hookPayload {
 }
 
 // HookPrompt is the UserPromptSubmit hook. It is silent for every prompt
-// except a continuity question ("nerede kalmistik", "beni hatirliyor musun"),
-// which brings the identity package — anywhere, including project sessions,
-// where it is otherwise never loaded. Cost is paid only when asked.
+// except a continuity question, which brings `ctx recap`'s answer — inside a
+// project, the project's own state first. Once per session (until the next
+// compaction): the answer is then in the context. This is the fast path; the
+// reference line tells the model to run `ctx recap` itself for the questions
+// a pattern list cannot see.
 func HookPrompt(env Env, repo string) int {
 	payload := readHookPayload(env)
 	if !isContinuityQuestion(payload.Prompt) {
 		return 0
 	}
+	marker := ""
+	if payload.SessionID != "" {
+		marker = filepath.Join(os.TempDir(), "ctx-prompt-"+sessionKey(payload.SessionID)+".txt")
+		if _, err := os.Stat(marker); err == nil {
+			return 0
+		}
+	}
 	if repo == "" {
 		repo = payload.Cwd
 	}
-	layers := store.Layers(repo)
-	if len(layers) == 0 {
+	text := RecapText(repo, payload.SessionID)
+	if text == "" {
 		return 0
 	}
-	project := ""
-	if layers[0].Layer == store.LayerProject {
-		project = layers[0].Data.Str("project")
-	}
-	for _, g := range layers {
-		if g.Layer != store.LayerGlobal {
-			continue
-		}
-		block := ProfileBlock(g, project, payload.SessionID, profileBudget, true)
-		if block == "" {
-			return 0
-		}
-		out, err := hookOutputFor("UserPromptSubmit", "DEVAM SORUSU — kimlik paketi:\n\n"+block)
-		if err != nil {
-			return 0
-		}
-		env.printf("%s\n", out)
+	out, err := hookOutputFor("UserPromptSubmit", "DEVAM SORUSU — ctx recap:\n\n"+fitEnvelope(text))
+	if err != nil {
 		return 0
 	}
+	if marker != "" {
+		os.WriteFile(marker, []byte("1\n"), 0o644)
+	}
+	env.printf("%s\n", out)
 	return 0
 }
 
@@ -248,6 +289,13 @@ func globalSecondaryText(ctx store.Context, body string) string {
 // never made, which is the one thing a tool can check. "No durable finding" is
 // a valid decision; making none is not.
 func HookCaptureCheck(env Env, repo string) int {
+	// SessionStart also fires after a compaction and on resume — the SAME
+	// session. "The previous session closed without a decision" would be false
+	// there, and the digest it points at is this session's own PreCompact dump.
+	switch readHookPayload(env).Source {
+	case "compact", "resume":
+		return 0
+	}
 	var buf bytes.Buffer
 	// The check runs through the same Close code path the user would invoke,
 	// so the hook can never drift from the command it is reporting on.

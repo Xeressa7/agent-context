@@ -211,6 +211,7 @@ func HookRecall(env Env, repo string) int {
 	}
 	var payload struct {
 		SessionID string         `json:"session_id"`
+		AgentID   string         `json:"agent_id"`
 		Cwd       string         `json:"cwd"`
 		ToolInput map[string]any `json:"tool_input"`
 	}
@@ -237,7 +238,7 @@ func HookRecall(env Env, repo string) int {
 
 	// A note already shown in this session is not shown again: it is still in
 	// the context, and repeating it is pure cost.
-	seenPath := recallSeenPath(payload.SessionID)
+	seenPath := recallSeenPath(payload.SessionID, payload.AgentID)
 	seen := map[string]bool{}
 	if seenPath != "" {
 		if b, err := os.ReadFile(seenPath); err == nil {
@@ -315,12 +316,20 @@ func recallShownPath(ctx store.Context, rel string) string {
 
 // recallSeenPath is the per-session record of shown notes. It lives in the OS
 // temp dir: it is session state, not memory, and must never be committed.
-func recallSeenPath(session string) string {
+//
+// Keyed by session AND agent: subagents fire PostToolUse with the lead's
+// session_id, so a note "shown" to a subagent was marked seen and never reached
+// the lead. The PreCompact flush clears these files (resetSessionMarkers).
+func recallSeenPath(session, agent string) string {
 	if session == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(session))
-	return filepath.Join(os.TempDir(), "ctx-recall-"+hex.EncodeToString(sum[:8])+".txt")
+	name := "ctx-recall-" + sessionKey(session)
+	if agent != "" {
+		sum := sha256.Sum256([]byte(agent))
+		name += "-" + hex.EncodeToString(sum[:4])
+	}
+	return filepath.Join(os.TempDir(), name+".txt")
 }
 
 // autoRecallOn reports whether recall runs (`auto_recall`, default on).

@@ -30,6 +30,8 @@ Kullanim:
   ctx audit [--repo YOL] [--top N]       (Geçerli/Tarihçe düzenine geçmesi gereken notlar — salt okunur)
   ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] [--no-lost] (anlattığı kod nottan sonra değişen + andığı ad kodda kalmayan notlar — salt okunur)
    ctx self-update [--check]  (kurulumu güncelle: fetch + fast-forward)
+  ctx recap [--repo YOL]      (devam sorusu: proje durumu + kisisel kimlik paketi)
+  ctx rule "kural — gerekce"  (kisisel kurala ekle; ~/.claude/CLAUDE.md importuyla her oturumda)
 
 Butun komutlar Go'da. Eski Turkce bayrak adlari gizli takma ad olarak kabul edilir.
 `
@@ -74,6 +76,20 @@ func run(env cli.Env, args []string) int {
 		return runStale(env, args[1:])
 	case "self-update":
 		return runSelfUpdate(env, args[1:])
+	case "rule":
+		if len(args) < 2 {
+			fmt.Fprint(os.Stderr, "HATA: kural metni verilmedi: ctx rule \"kural — gerekce\"\n")
+			return 2
+		}
+		return cli.Rule(env, cli.RuleOptions{Text: strings.Join(args[1:], " ")})
+	case "recap":
+		fs := newFlagSet("recap")
+		opts := cli.RecapOptions{}
+		fs.StringVar(&opts.Repo, "repo", "", "manifest aramasinin baslayacagi dizin")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		return cli.Recap(env, opts)
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stdout, usage)
 		return 0

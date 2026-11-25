@@ -510,7 +510,8 @@ katman **yalnız bir referanstır** — proje oturumları kişisel bilgi için b
 
 | | Proje oturumu | Proje dışı oturum |
 |---|---|---|
-| Harita kancası | proje haritası ("kanonik") + `KISISEL KURALLAR` (genel + bu projeye etiketli; 1.500 karakter tavan) + tek satır `KISISEL KATMAN` referansı | kimlik paketi + tek harita: `KISISEL HAFIZA HARITASI` |
+| Harita kancası | proje haritası ("kanonik") + tek satır `KISISEL KATMAN` referansı (`ctx recap` · `ctx rule` · kapanış yolu) | kimlik paketi + tek harita: `KISISEL HAFIZA HARITASI` |
+| Kullanıcının kuralları | `~/.claude/CLAUDE.md` importuyla (kanca değil) | aynı |
 | `ctx search` | yalnız proje; sonuç yoksa `--layer genel` ipucu | kişisel sonuçlar, `~/.memory/...` yollarıyla |
 | Dosya hatırlatması | proje notları (en çok 2) + kişisel katmandan en çok 1 (yalnız makine dosyasının tam yolu) | kişisel |
 | Capture kapısı / ham döküm | yalnız proje | kapı yok; döküm kişisel hafızaya |
@@ -521,8 +522,8 @@ uzantısız ve nokta dosyaları dahil. Yalnız-ad eşleşmesi yoktur; kişisel b
 andığı `config.yaml` her projenin `config.yaml`'ında tetiklenmemelidir.
 
 **Yazma kuralı:** proje bilgisi projenin hafızasına, kullanıcı/makine bilgisi genel
-katmana. Proje içinden kişisel not: `ctx close --layer genel --note <yol>`
-(`~/.memory/...` biçimi de kabul edilir). `--layer proje|genel` `search`, `index`,
+katmana. Proje içinden kişisel not: `ctx close --note ~/.memory/<yol>` — katman notun
+yolundan anlaşılır. `--layer proje|genel` `search`, `index`,
 `validate`, `close`'ta tek katmanı seçer; `search` varsayılan olarak yalnız birincil
 katmanı arar.
 
@@ -538,27 +539,62 @@ oturumuna sızar), consumer kaydı, `.gitignore` satırı, skill (kullanıcı d�
 skill aynı adlı proje skill'ini gölgeler). Var olan farklı bir `global_memory`
 ezilmez.
 
+**Kurallar — yerli talimat kanalı:** `profil/Kurallar.md`'yi `~/.claude/CLAUDE.md`
+**import eder** (`@~/.memory/profil/Kurallar.md`, işaretli blok; `bootstrap --global`
+yazar, dosyanın geri kalanına dokunmaz). Kanca değil: kanca çıktısı yalnız ana oturuma
+gider, alt ajanlar CLAUDE.md hiyerarşisini yükler ama SessionStart çıktısını almaz
+(2026-11-25: bir danışman alt ajan kanca kurallarını hiç görmedi); `~/.claude/CLAUDE.md`
+her projede, her alt ajanda, `/compact` sonrası da yüklenir ve aynı bayta mal olur.
+Codex'te import yok: `~/.codex/AGENTS.md`'ye işaretli **kopya** üretilir (Codex kuruluysa).
+Ekleme tek çağrı: `ctx rule "kural — gerekçe"` (kopyayı da tazeler). Projeye özel
+kural kişisel dosyaya değil projenin hafızasına yazılır.
+
 **Kimlik paketi — `<genel hafıza>/profil/`:** kullanıcının konu olduğu yerde gelir —
-proje dışı oturumun başında ve **her yerde** bir devam sorusunda ("nerede kalmıştık",
-"beni hatırlıyor musun", "where were we"; `ctx hook prompt`, UserPromptSubmit). Proje
-oturumunun başında yalnız `Kurallar.md` gelir (kurallar her oturumda geçerlidir; okunmamış
-kurala uyulamaz); kimlik, kartlar ve konular devam sorusu sorulunca gelir. Sıradan
-mesajda kanca hiçbir şey basmaz.
+proje dışı oturumun başında ve bir devam sorusunda (`ctx recap`). Proje oturumunun
+başında gelmez.
 
-| Dosya | Enjekte edilen | Asgari pay |
-|---|---|---|
-| `Kimlik.md` | tamamı | %8 |
-| `Kurallar.md` | `[kapsam: <proje>]` etiketli satırlar yalnız o projede; etiketsiz ve `[kapsam: genel]` her yerde; kırpılırsa baş + son | %40 |
-| `Son-Oturum.md` | yalnız en üstteki (en yeni) kart | %15 |
-| `Konular.md` | yalnız `###` başlık + `**Durum:**` + `**Sonraki adım:**` satırları | %12 |
+| Dosya | Enjekte edilen | Asgari pay | Yazan |
+|---|---|---|---|
+| `Kimlik.md` | tamamı | %20 | ajan, yerinde (kullanıcının açıkça söylediği) |
+| `Son-Oturum.md` | en yeni 2 kart | %35 | **kapanış kancası** (aşağıda) |
+| `Konular.md` | yalnız `###` + `**Durum:**` + `**Sonraki adım:**` | %25 | ajan, yerinde |
 
-Bütçe 5.000 karakter (Claude Code 10.000 karakterin üstünü dosyaya döker). Sığmazsa her
-dosya önce asgari payını, artan bütçe öncelik sırasıyla (Kimlik → Kurallar → Son oturum →
-Konular) karşılanmamış ihtiyaca gider; kırpma `[... kirpildi (n/m karakter) — tam metin:
-<yol>]` ile açıkça işaretlenir. Başlık `oturum=<8 karakter>; simdi=<yerel saat>` verir:
-ajan tarihi tahmin etmez. Paket boşsa proje dışı oturum ajandan en çok 3 kısa tanışma
-sorusu ister. `profil/` not değildir (`skip_dirs: [profil]`): haritada görünmez, ajan
-dosyaları yerinde düzenler (yazma kuralları kişisel hafızanın README'sinde).
+Bütçe 5.000 karakter. Sığmazsa her dosya önce asgari payını, artan bütçe öncelik
+sırasıyla (Kimlik → Son oturum → Konular) karşılanmamış ihtiyaca gider; kırpma
+`[... kirpildi (n/m karakter) — tam metin: <yol>]` ile işaretlenir. Başlık
+`oturum=<8 karakter>; simdi=<yerel saat>` verir: ajan tarihi tahmin etmez. Paket boşsa
+proje dışı oturum ajandan en çok 3 kısa tanışma sorusu ister. `profil/` not değildir
+(`skip_dirs: [profil]`).
+
+**Devir kartı — mekanizma, disiplin değil:** "oturum sonunda kartını yaz" ajanın
+yapamayacağı bir görevdir — oturumun bittiği ona söylenmez. Kartı `SessionEnd`
+kancası (`ctx hook flush`) yazar: `## TARİH SAAT · <proje|kisisel> · <oturum>`, yer,
+HEAD, kullanıcının ilk ve son gerçek isteği (harness mesajları ayıklanır). En yeni en
+üstte; aynı oturum yeniden kapanırsa kartı değişir; en çok 5 kart. Model çağrılmaz,
+çıkarım yapılmaz.
+
+**Devam sorusu — `ctx recap`:** proje içinde ÖNCE projenin durumu (`sessions/CURRENT.md`,
+2.500 karakter tavan, açık işlerin yolu), sonra kimlik paketi; proje dışında kimlik
+paketi. İki yol: (1) referans satırı modele "devam/kimlik sorusunda `ctx recap`"
+der — örüntü listesinin göremediği soruları model kendisi tanır; (2) `ctx hook prompt`
+(UserPromptSubmit) bilinen kalıplarda ("nerede kalmıştık", "dün ne yaptık", "beni
+hatırlıyor musun", "where were we" …; aksan katlamalı) cevabı kendisi enjekte eder —
+oturum başına BİR kez (sonraki compaction'a kadar). Harness mesajları
+(`<task-notification>`, `<command-…>`, …) hiç sayılmaz; "geçen sefer" gibi geçmişteki
+bir değişikliği işaret eden kalıplar bilerek dışarıda. Sıradan mesajda kanca hiçbir
+şey basmaz.
+
+**Bağlam zarfı:** SessionStart çıktısının TAMAMI 9.000 karakterle sınırlıdır (Claude
+Code 10.000'in üstünü dosyaya döker, modele 2.000 karakterlik önizleme gösterir ve
+okumasını istemez). Harita dışındaki bölümler önce hesaplanır, harita kalan bütçeye
+küçülür; yine de taşarsa satır sınırında işaretli kesilir.
+
+**Oturum kaynağı:** SessionStart `source` alanı okunur. `resume`: harita basılmaz
+(transcript zaten taşıyor). `compact`: harita yeniden basılır (önceki kanca çıktısı
+özetlenmiştir); capture kapısı uyarmaz (aynı oturum — "önceki oturum kapanmış" yanlış
+olurdu). PreCompact flush oturumun geçici işaretlerini (hatırlatma görülenleri, devam
+bloğu) sıfırlar. Hatırlatmanın "görüldü" kaydı oturum + alt ajan başınadır: alt ajanın
+gördüğü not liderden gizlenmez.
 
 **Gizlilik:** `visibility: private` (ya da `ozel`/`gizli`) not otomatik bağlama —
 harita ve dosya hatırlatması — hiç girmez; yalnız açık `ctx search` bulur. Her iki

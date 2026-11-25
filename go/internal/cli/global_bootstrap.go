@@ -73,18 +73,22 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 	}
 	// The identity package: missing files are created from the template,
 	// existing ones are never touched (they are the user's own words).
-	for _, p := range profileParts {
-		target := filepath.Join(memory, profileDir, p.file)
+	for _, file := range profileFiles {
+		target := filepath.Join(memory, profileDir, file)
 		if _, err := os.Stat(target); err == nil {
 			continue
 		}
 		if write {
-			text, err := template("personal/" + profileDir + "/" + p.file)
+			text, err := template("personal/" + profileDir + "/" + file)
 			if err == nil && os.MkdirAll(filepath.Dir(target), 0o755) == nil {
 				writeText(target, text)
 			}
 		}
-		env.printf("   + %s/%s\n", profileDir, p.file)
+		env.printf("   + %s/%s\n", profileDir, file)
+	}
+	// Rules ride the native instruction files (every session, every subagent).
+	for _, line := range installRules(memory, write) {
+		env.printf("   %s\n", line)
 	}
 	if !pendingIgnored(memory) {
 		if write {

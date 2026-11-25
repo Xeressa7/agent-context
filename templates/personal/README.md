@@ -10,15 +10,15 @@ karar kullanıcınındır.
 
 ## Kimlik paketi — `profil/`
 
-Her oturumun başında (ve "nerede kalmıştık / beni hatırlıyor musun" gibi sorularda)
-kanca bu dört dosyayı bütçeyle enjekte eder. Not değildirler (haritada görünmezler);
-ajan onları **yerinde düzenler**.
+Proje dışı oturumun başında ve her yerde devam sorusunda (`ctx recap`) Kimlik,
+son kartlar ve Konular bütçeyle gelir; Kurallar her oturumda `~/.claude/CLAUDE.md`
+üzerinden yüklenir. Not değildirler (haritada görünmezler).
 
 | Dosya | Ne | Nasıl yazılır |
 |---|---|---|
 | `Kimlik.md` | Kim, nasıl hitap edilir, ne iş yapar, nasıl bir yardımcı ister | Yalnız kullanıcının açıkça söylediği, kalıcı bilgi. Uydurma yok. |
-| `Kurallar.md` | Düzeltmelerden çıkan kurallar | Kullanıcı bir şeyi düzeltince HEMEN tek satır + tek cümle gerekçe. Projeye özel kural: satır başına `[kapsam: <proje>]` — yalnız o projede görünür. |
-| `Son-Oturum.md` | Oturum devir kartları | En yeni kart EN ÜSTE: `## YYYY-AA-GG SS:DD · etiket · <oturum>`. Ajan yalnız KENDİ kartını yazar/yeniden yazar; en çok 5 kart, eskisi silinir. |
+| `Kurallar.md` | Düzeltmelerden çıkan kurallar | `ctx rule "kural — gerekçe"`. `~/.claude/CLAUDE.md` bu dosyayı import eder: her oturumda ve alt ajanlarda geçerli. Projeye özel kural projenin hafızasına. |
+| `Son-Oturum.md` | Oturum devir kartları | Kapanış kancası (`ctx hook flush`) yazar: yer, proje, HEAD, ilk ve son istek. En yeni en üstte, en çok 5 kart. Elle yazılmaz. |
 | `Konular.md` | Süren konular | `### Konu` + `**Durum:**` + `**Sonraki adım:**`. Yerinde güncellenir; tarihli paragraf eklenmez. Biten konu silinir. |
 
 Kanca `simdi=` ve `oturum=` verir: tarih oradan alınır, tahmin edilmez.

@@ -178,6 +178,21 @@ func readCaptureLog(memory string) []captureRecord {
 
 // Close records the session's capture decision.
 func Close(env Env, opts CloseOptions) int {
+	// The layer follows the note: a note under the global memory closes in the
+	// global layer, wherever the session runs. A second close flavour the agent
+	// must remember (`--layer genel`) is a step it will get wrong.
+	if opts.Layer == "" {
+		if g, ok := store.GlobalContext(); ok {
+			for _, n := range opts.Notes {
+				if p, err := filepath.Abs(store.ExpandHome(filepath.FromSlash(n))); err == nil &&
+					filepath.IsAbs(store.ExpandHome(filepath.FromSlash(n))) &&
+					strings.HasPrefix(strings.ToLower(p), strings.ToLower(g.MemoryPath)+string(filepath.Separator)) {
+					opts.Layer = store.LayerGlobal
+					break
+				}
+			}
+		}
+	}
 	ctx, err := store.LoadLayer(opts.Repo, opts.Layer)
 	if err != nil {
 		env.printf("HATA: %s.\n", err) // stdout — bkz. search.go

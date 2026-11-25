@@ -11,7 +11,8 @@ import (
 )
 
 // Kimlik paketi: kullanıcının konu olduğu yerde (proje dışı oturum, devam
-// sorusu) bütçeyle gelir; proje oturumu ondan bedel ödemez.
+// sorusu) bütçeyle gelir; proje oturumu ondan bedel ödemez. Kurallar paketin
+// parçası değildir: ~/.claude/CLAUDE.md importuyla her oturumda ve alt ajanda.
 
 func profileHome(t *testing.T) (home, mem string) {
 	t.Helper()
@@ -22,62 +23,52 @@ func profileHome(t *testing.T) (home, mem string) {
 	writeFile(t, filepath.Join(mem, "profil", "Kimlik.md"),
 		"# Kimlik\n\n<!-- yonerge -->\n\n- Hitap: Onur\n- Is: yapi denetim yazilimi\n")
 	writeFile(t, filepath.Join(mem, "profil", "Kurallar.md"),
-		"# Kurallar\n\n- Talimatsiz commit yok — kullanici karar verir.\n"+
-			"- [kapsam: proj] Testleri tam suitle kos — kismi kosu yanilttı.\n"+
-			"- [kapsam: baska] Baska projeye ozel kural.\n")
+		"# Kurallar\n\n- Talimatsiz commit yok — kullanici karar verir.\n")
 	writeFile(t, filepath.Join(mem, "profil", "Son-Oturum.md"),
 		"# Son oturum\n\n## 2026-11-25 12:00 · tarayici · abcd1234\n\nHP tarayici eSCL'e alindi.\n\n"+
-			"## 2026-11-24 09:00 · rdp · ffff0000\n\nESKI KART\n")
+			"## 2026-11-24 09:00 · rdp · ffff0000\n\nIKINCI KART\n\n"+
+			"## 2026-11-23 09:00 · eski · eeee0000\n\nUCUNCU KART\n")
 	writeFile(t, filepath.Join(mem, "profil", "Konular.md"),
 		"# Konular\n\n### Genel katman\n**Durum:** Faz 2\nuzun ayrinti satiri\n**Sonraki adım:** kimlik testleri\n")
 	return home, mem
 }
 
 func TestProfileBlockShapes(t *testing.T) {
-	_, mem := profileHome(t)
+	profileHome(t)
 	g, _ := store.GlobalContext()
-	_ = mem
-	block := ProfileBlock(g, "proj", "abcd1234ef", profileBudget, false)
+	block := ProfileBlock(g, "abcd1234ef", profileBudget, false)
 	for _, want := range []string{
 		"KIMLIK PAKETI", "oturum=abcd1234;", "simdi=2026-11-25 14:30 +03:00",
-		"Hitap: Onur", "Talimatsiz commit yok", "[kapsam: proj] Testleri",
-		"HP tarayici eSCL'e alindi", "### Genel katman", "**Durum:** Faz 2", "**Sonraki adım:** kimlik testleri",
+		"Hitap: Onur", "HP tarayici eSCL'e alindi", "IKINCI KART",
+		"### Genel katman", "**Durum:** Faz 2", "**Sonraki adım:** kimlik testleri", "ctx rule",
 	} {
 		if !strings.Contains(block, want) {
 			t.Errorf("blok %q içermeli:\n%s", want, block)
 		}
 	}
-	for _, not := range []string{"yonerge", "Baska projeye ozel", "ESKI KART", "uzun ayrinti"} {
+	// Kurallar CLAUDE.md'den gelir; burada ikinci kez ödenmez.
+	for _, not := range []string{"yonerge", "UCUNCU KART", "uzun ayrinti", "Talimatsiz commit"} {
 		if strings.Contains(block, not) {
 			t.Errorf("blok %q içermemeli:\n%s", not, block)
 		}
-	}
-	// Proje dışında projeye etiketli kural düşer, genel kural kalır.
-	outside := ProfileBlock(g, "", "", profileBudget, false)
-	if strings.Contains(outside, "[kapsam: proj]") || !strings.Contains(outside, "Talimatsiz commit") {
-		t.Errorf("proje dışında yalnız etiketsiz kurallar:\n%s", outside)
 	}
 }
 
 func TestProfileBudgetFloorsAndMarker(t *testing.T) {
 	_, mem := profileHome(t)
-	var rules strings.Builder
-	rules.WriteString("# Kurallar\n\n- ILK KURAL\n")
+	var topics strings.Builder
+	topics.WriteString("# Konular\n\n")
 	for i := 0; i < 200; i++ {
-		rules.WriteString("- ara kural dolgu metni dolgu metni dolgu metni " + itoa(i) + "\n")
+		topics.WriteString("### Konu " + itoa(i) + " dolgu dolgu dolgu\n**Durum:** surer dolgu metni\n")
 	}
-	rules.WriteString("- EN YENI KURAL\n")
-	writeFile(t, filepath.Join(mem, "profil", "Kurallar.md"), rules.String())
+	writeFile(t, filepath.Join(mem, "profil", "Konular.md"), topics.String())
 	g, _ := store.GlobalContext()
-	block := ProfileBlock(g, "", "", 2000, false)
-	if n := len([]rune(block)); n > 2000+900 { // başlık + bakım satırı bütçe dışı
+	block := ProfileBlock(g, "", 2000, false)
+	if n := len([]rune(block)); n > 2000+700 { // başlık + not satırı bütçe dışı
 		t.Errorf("blok bütçeyi aşmamalı: %d", n)
 	}
-	if !strings.Contains(block, "kirpildi") || !strings.Contains(block, "~/.memory/profil/Kurallar.md") {
+	if !strings.Contains(block, "kirpildi") || !strings.Contains(block, "~/.memory/profil/Konular.md") {
 		t.Errorf("kırpma açıkça işaretlenmeli, kaynak gösterilmeli:\n%s", block)
-	}
-	if !strings.Contains(block, "ILK KURAL") || !strings.Contains(block, "EN YENI KURAL") {
-		t.Errorf("kurallar baş+son korunmalı (en yeni en altta):\n%s", block)
 	}
 	if !strings.Contains(block, "Hitap: Onur") || !strings.Contains(block, "HP tarayici") {
 		t.Errorf("asgari paylar diğer dosyaları korumalı:\n%s", block)
@@ -85,15 +76,15 @@ func TestProfileBudgetFloorsAndMarker(t *testing.T) {
 }
 
 func TestAllocateFitsAndRedistributes(t *testing.T) {
-	if got := allocate([]int{10, 20, 30, 40}, 1000); got[3] != 40 {
+	if got := allocate([]int{10, 20, 30}, 1000); got[2] != 30 {
 		t.Errorf("sığınca hepsi tam: %v", got)
 	}
-	got := allocate([]int{50, 5000, 100, 100}, 1000)
+	got := allocate([]int{50, 100, 5000}, 1000)
 	sum := 0
 	for _, a := range got {
 		sum += a
 	}
-	if sum != 1000 || got[0] != 50 || got[2] != 100 || got[3] != 100 {
+	if sum != 1000 || got[0] != 50 || got[1] != 100 {
 		t.Errorf("küçükler tam, artan büyüğe: %v (toplam %d)", got, sum)
 	}
 }
@@ -101,10 +92,10 @@ func TestAllocateFitsAndRedistributes(t *testing.T) {
 func TestProfileEmptyOnboardsOnlyWhenAsked(t *testing.T) {
 	globalHome(t)
 	g, _ := store.GlobalContext()
-	if b := ProfileBlock(g, "", "", profileBudget, false); b != "" {
+	if b := ProfileBlock(g, "", profileBudget, false); b != "" {
 		t.Errorf("boş paket sessiz olmalı: %q", b)
 	}
-	if b := ProfileBlock(g, "", "", profileBudget, true); !strings.Contains(b, "en cok 3 kisa soru") {
+	if b := ProfileBlock(g, "", profileBudget, true); !strings.Contains(b, "en cok 3 kisa soru") {
 		t.Errorf("tanışma talimatı beklenir: %q", b)
 	}
 }
@@ -123,39 +114,46 @@ func TestHookIndexIdentityOnlyOutsideProjects(t *testing.T) {
 	env, out, _ = testEnv()
 	HookIndex(env, proj)
 	inside := hookContext(t, out.String())
-	for _, not := range []string{"KIMLIK PAKETI", "Hitap: Onur", "HP tarayici", "Genel katman", "Baska projeye"} {
+	for _, not := range []string{"KIMLIK PAKETI", "Hitap: Onur", "HP tarayici", "Talimatsiz commit"} {
 		if strings.Contains(inside, not) {
 			t.Errorf("proje oturumu %q için bedel ödememeli:\n%s", not, inside)
 		}
 	}
-	// Kurallar her oturumda geçerlidir: genel + bu projeye etiketli olanlar gelir.
-	for _, want := range []string{"KISISEL KURALLAR", "Talimatsiz commit yok", "[kapsam: proj] Testleri"} {
+	for _, want := range []string{"ctx recap", "ctx rule", "ctx close --note ~/.memory/"} {
 		if !strings.Contains(inside, want) {
-			t.Errorf("proje oturumu %q içermeli:\n%s", want, inside)
+			t.Errorf("referans satırı %q söylemeli:\n%s", want, inside)
 		}
 	}
 }
 
-func TestHookPromptContinuityOnly(t *testing.T) {
+func TestHookPromptRecapOncePerSession(t *testing.T) {
 	home, _ := profileHome(t)
 	proj := globalProject(t, home, "")
-	prompt := func(text string) string {
+	writeFile(t, filepath.Join(proj, ".memory", "sessions", "CURRENT.md"), "# Nerede kaldik\n\nHAKEDIS EKRANI YARIM\n")
+	prompt := func(session, text string) string {
 		env, out, _ := testEnv()
-		env.In = strings.NewReader(`{"session_id":"s1","cwd":"` + filepath.ToSlash(proj) +
+		env.In = strings.NewReader(`{"session_id":"` + session + `","cwd":"` + filepath.ToSlash(proj) +
 			`","prompt":` + jsonString(text) + `}`)
 		HookPrompt(env, "")
 		return out.String()
 	}
-	if got := prompt("Nerede kalmıştık?"); !strings.Contains(got, "Hitap: Onur") ||
-		!strings.Contains(got, "[kapsam: proj]") || !strings.Contains(got, "UserPromptSubmit") {
-		t.Errorf("devam sorusu kimlik paketini (proje kuralıyla) getirmeli:\n%s", got)
+	t.Cleanup(func() { resetSessionMarkers("s1"); resetSessionMarkers("s2") })
+	got := prompt("s1", "Nerede kalmıştık?")
+	if !strings.Contains(got, "HAKEDIS EKRANI YARIM") || !strings.Contains(got, "Hitap: Onur") {
+		t.Fatalf("devam sorusu proje durumu + kimlik getirmeli:\n%s", got)
 	}
-	if got := prompt("beni HATIRLIYOR musun"); !strings.Contains(got, "KIMLIK PAKETI") {
-		t.Errorf("büyük/küçük harf ve aksan fark etmemeli:\n%s", got)
+	if strings.Index(got, "HAKEDIS") > strings.Index(got, "Hitap") {
+		t.Errorf("proje içinde önce projenin durumu gelmeli:\n%s", got)
 	}
-	for _, sessiz := range []string{"hakedis hesabini duzelt", "tamam devam",
-		"<task-notification>nerede kaldik</task-notification>"} {
-		if got := prompt(sessiz); strings.TrimSpace(got) != "" {
+	if again := prompt("s1", "nerede kalmistik"); strings.TrimSpace(again) != "" {
+		t.Errorf("aynı oturumda ikinci kez ödenmemeli:\n%s", again)
+	}
+	if got := prompt("s2", "dün ne yaptık"); !strings.Contains(got, "KIMLIK PAKETI") {
+		t.Errorf("'dün ne yaptık' devam sorusudur:\n%s", got)
+	}
+	for i, sessiz := range []string{"hakedis hesabini duzelt", "tamam devam",
+		"geçen sefer yazdığın fonksiyonu sil", "<task-notification>nerede kaldik</task-notification>"} {
+		if got := prompt("s3-"+itoa(i), sessiz); strings.TrimSpace(got) != "" {
 			t.Errorf("%q sessiz kalmalı:\n%s", sessiz, got)
 		}
 	}
@@ -182,16 +180,15 @@ func TestPrivateNoteOutOfAutomaticContext(t *testing.T) {
 	}
 }
 
-func TestBootstrapGlobalScaffoldsIdentityPackage(t *testing.T) {
+func TestBootstrapGlobalScaffoldsIdentityAndRulesImport(t *testing.T) {
 	home := t.TempDir()
 	fakeHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("CTX_GLOBAL", "")
-	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("CODEX_HOME", "")
+	// Kullanıcının kendi ~/.claude/CLAUDE.md içeriği korunur.
+	writeFile(t, filepath.Join(home, ".claude", "CLAUDE.md"), "# Benim notlarim\n\nkendi satirim\n")
 	chdir(t, home)
-	// Var olan kimlik dosyası ezilmez.
 	mem := filepath.Join(home, ".memory")
 	writeFile(t, filepath.Join(mem, "profil", "Kimlik.md"), "# Kimlik\n\n- Hitap: Onur\n")
 	env, out, _ := testEnv()
@@ -206,21 +203,175 @@ func TestBootstrapGlobalScaffoldsIdentityPackage(t *testing.T) {
 			t.Errorf("%s kurulmalı", f)
 		}
 	}
-	cfg := readFile(t, filepath.Join(mem, "ctx.yaml"))
-	if !strings.Contains(cfg, "skip_dirs: [profil]") {
+	claude := readFile(t, filepath.Join(home, ".claude", "CLAUDE.md"))
+	if !strings.Contains(claude, "kendi satirim") || !strings.Contains(claude, "\n@~/.memory/profil/Kurallar.md\n") {
+		t.Errorf("CLAUDE.md kullanıcı içeriğini korumalı ve kuralları import etmeli:\n%s", claude)
+	}
+	if cfg := readFile(t, filepath.Join(mem, "ctx.yaml")); !strings.Contains(cfg, "skip_dirs: [profil]") {
 		t.Errorf("profil not sayılmamalı (skip_dirs):\n%s", cfg)
 	}
-	env, out, _ = testEnv()
+	env, _, _ = testEnv()
 	BootstrapGlobal(env, GlobalBootstrapOptions{})
-	if strings.Count(readFile(t, filepath.Join(mem, "ctx.yaml")), "skip_dirs") != 1 {
-		t.Errorf("ikinci koşum skip_dirs'ü tekrar eklememeli:\n%s", readFile(t, filepath.Join(mem, "ctx.yaml")))
+	if n := strings.Count(readFile(t, filepath.Join(home, ".claude", "CLAUDE.md")), rulesStart); n != 1 {
+		t.Errorf("ikinci koşum bloğu çoğaltmamalı: %d", n)
 	}
-	// Kimlik dosyaları not değildir: validate onları frontmatter'sız diye suçlamaz.
+	if strings.Count(readFile(t, filepath.Join(mem, "ctx.yaml")), "skip_dirs") != 1 {
+		t.Errorf("ikinci koşum skip_dirs'ü tekrar eklememeli")
+	}
 	if fs, _ := Check(mem, false); containsMsg(fs, "frontmatter") {
 		t.Errorf("profil/ not sayılmamalı: %v", fs)
 	}
-	if raw := readFile(t, filepath.Join(home, ".claude", "settings.json")); !strings.Contains(raw, "UserPromptSubmit") ||
-		!strings.Contains(raw, "hook prompt") {
+	if raw := readFile(t, filepath.Join(home, ".claude", "settings.json")); !strings.Contains(raw, "hook prompt") {
 		t.Error("devam sorusu kancası kurulmalı")
+	}
+}
+
+func TestRuleAppendsOnceAndRefreshesCodex(t *testing.T) {
+	home, mem := profileHome(t)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	writeFile(t, filepath.Join(home, ".codex", "AGENTS.md"), "# codex\n")
+	env, out, _ := testEnv()
+	if code := Rule(env, RuleOptions{Text: "Önce planı göster — kullanıcı yönü belirler"}); code != 0 {
+		t.Fatalf("exit = %d: %s", code, out.String())
+	}
+	rules := readFile(t, filepath.Join(mem, "profil", "Kurallar.md"))
+	if strings.Count(rules, "- Önce planı göster") != 1 {
+		t.Errorf("kural eklenmeli:\n%s", rules)
+	}
+	env, _, _ = testEnv()
+	Rule(env, RuleOptions{Text: "Önce planı göster — kullanıcı yönü belirler"})
+	if strings.Count(readFile(t, filepath.Join(mem, "profil", "Kurallar.md")), "Önce planı") != 1 {
+		t.Errorf("aynı kural iki kez eklenmemeli")
+	}
+	if codex := readFile(t, filepath.Join(home, ".codex", "AGENTS.md")); !strings.Contains(codex, "Önce planı göster") ||
+		!strings.Contains(codex, "Talimatsiz commit") {
+		t.Errorf("Codex kopyası tazelenmeli (import yok):\n%s", codex)
+	}
+}
+
+func TestHandoffCardWrittenMechanically(t *testing.T) {
+	home, mem := profileHome(t)
+	proj := globalProject(t, home, "")
+	flush := func(session string, prompts ...string) {
+		tr := filepath.Join(t.TempDir(), session+".jsonl")
+		var recs []string
+		for _, p := range prompts {
+			recs = append(recs, `{"type": "user", "message": {"content": `+jsonString(p)+`}}`,
+				`{"type": "assistant", "message": {"content": [{"type": "text", "text": "tamam"}]}}`)
+		}
+		writeJSONL(t, tr, recs)
+		env, _, _ := testEnv()
+		env.In = strings.NewReader(`{"transcript_path":"` + filepath.ToSlash(tr) + `","session_id":"` + session +
+			`","cwd":"` + filepath.ToSlash(proj) + `"}`)
+		HookFlush(env, FlushOptions{Repo: proj, Tool: "claude", Reason: "sessionend",
+			Now: time.Date(2026, 11, 26, 9, 15, 0, 0, time.Local)})
+	}
+	flush("yeni1234aaaa", "<command-name>/clear</command-name>", "hakedis ekranini bitir", "testleri kos")
+	cards := splitCards(profileText(mem, "Son-Oturum.md"))
+	if len(cards) != 4 || !strings.HasPrefix(cards[0], "## 2026-11-26 09:15 · proj · yeni1234") {
+		t.Fatalf("yeni kart en üste, proje etiketiyle:\n%v", cards)
+	}
+	for _, want := range []string{"Ilk istek: hakedis ekranini bitir", "Son istek: testleri kos", "Yer: `~/Dev/proj`"} {
+		if !strings.Contains(cards[0], want) {
+			t.Errorf("kart %q içermeli:\n%s", want, cards[0])
+		}
+	}
+	// Aynı oturum yeniden kapanırsa kartı değişir, çoğalmaz; en çok 5 kart kalır.
+	flush("yeni1234aaaa", "hakedis ekranini bitir", "commit hazirla")
+	for i := 0; i < 4; i++ {
+		flush("oturum"+itoa(i)+"xxxxxx", "is "+itoa(i), "son "+itoa(i))
+	}
+	cards = splitCards(profileText(mem, "Son-Oturum.md"))
+	if len(cards) != handoffKeep {
+		t.Errorf("en çok %d kart: %d", handoffKeep, len(cards))
+	}
+	if n := strings.Count(profileText(mem, "Son-Oturum.md"), "yeni1234"); n != 1 {
+		t.Errorf("aynı oturumun kartı tek olmalı: %d", n)
+	}
+}
+
+func TestHookIndexEnvelopeBudget(t *testing.T) {
+	home, _ := globalHome(t)
+	proj := globalProject(t, home, "")
+	// Gerçek risk: açıklamalı harita 16.000'lik harita bütçesine sığıyor ama
+	// Claude Code'un 10.000 tavanını aşıyor (yapit 2026-11-25: 9.725 ve büyüyor).
+	long := strings.Repeat("uzun aciklama metni ", 12)
+	for i := 0; i < 90; i++ {
+		writeFile(t, filepath.Join(proj, ".memory", "facts", "not-"+itoa(i)+".md"),
+			"---\ntitle: N\ndescription: "+long+"\nstatus: active\nupdated: 2026-08-13\n---\n\ngovde\n")
+	}
+	env, out, _ := testEnv()
+	HookIndex(env, proj)
+	ctx := hookContext(t, out.String())
+	if n := len([]rune(ctx)); n > 10000 {
+		t.Errorf("enjeksiyon Claude Code'un 10.000 karakter tavanını aşmamalı: %d", n)
+	}
+	if !strings.Contains(ctx, "KISISEL KATMAN") {
+		t.Errorf("referans satırı tavan yüzünden düşmemeli:\n%s", ctx[len(ctx)-400:])
+	}
+}
+
+func TestSessionStartSources(t *testing.T) {
+	home, _ := globalHome(t)
+	proj := globalProject(t, home, "")
+	run := func(hook func(Env, string) int, source string) string {
+		env, out, _ := testEnv()
+		env.In = strings.NewReader(`{"source":"` + source + `"}`)
+		hook(env, proj)
+		return out.String()
+	}
+	if got := run(HookIndex, "resume"); strings.TrimSpace(got) != "" {
+		t.Errorf("resume'da harita ikinci kez basılmamalı:\n%s", got)
+	}
+	if got := run(HookIndex, "compact"); !strings.Contains(got, "KANONIK") {
+		t.Errorf("compact sonrası harita yeniden gelmeli:\n%s", got)
+	}
+	// Kirli çalışma ağacı: başlangıçta uyarır, compact'ta (aynı oturum) uyarmaz.
+	gitOK(t, proj, "init", "--quiet")
+	writeFile(t, filepath.Join(proj, "kirli.txt"), "x\n")
+	if got := run(HookCaptureCheck, "startup"); !strings.Contains(got, "CAPTURE") {
+		t.Errorf("başlangıçta kapı uyarmalı:\n%s", got)
+	}
+	if got := run(HookCaptureCheck, "compact"); strings.TrimSpace(got) != "" {
+		t.Errorf("compact aynı oturumdur, 'önceki oturum' uyarısı yanlış:\n%s", got)
+	}
+}
+
+func TestCloseInfersGlobalLayerFromNotePath(t *testing.T) {
+	home, mem := globalHome(t)
+	proj := globalProject(t, home, "")
+	env, out, _ := testEnv()
+	if code := Close(env, CloseOptions{Repo: proj, Notes: []string{"~/.memory/facts/tarayici.md"}}); code != 0 {
+		t.Fatalf("--layer olmadan genel not kapanmalı: %d\n%s", code, out.String())
+	}
+	if log := readFile(t, filepath.Join(mem, "sessions", "capture-log.jsonl")); !strings.Contains(log, "facts/tarayici.md") {
+		t.Errorf("kayıt genel hafızaya düşmeli:\n%s", log)
+	}
+}
+
+func TestRecallSeenPerAgent(t *testing.T) {
+	home, _ := globalHome(t)
+	proj := globalProject(t, home, "")
+	t.Cleanup(func() { resetSessionMarkers("oturum-r") })
+	recall := func(agent string) string {
+		env, out, _ := testEnv()
+		env.In = strings.NewReader(`{"session_id":"oturum-r","agent_id":"` + agent + `","cwd":"` +
+			filepath.ToSlash(proj) + `","tool_input":{"file_path":"` +
+			filepath.ToSlash(filepath.Join(proj, "app", "hakedis.py")) + `"}}`)
+		HookRecall(env, "")
+		return out.String()
+	}
+	if got := recall("alt-ajan"); !strings.Contains(got, "hakedis.md") {
+		t.Fatalf("alt ajan notu görmeli:\n%s", got)
+	}
+	if got := recall(""); !strings.Contains(got, "hakedis.md") {
+		t.Errorf("alt ajanın gördüğü not lider ajandan gizlenmemeli:\n%s", got)
+	}
+	if got := recall(""); strings.TrimSpace(got) != "" {
+		t.Errorf("lider aynı notu ikinci kez almamalı:\n%s", got)
+	}
+	resetSessionMarkers("oturum-r") // compact
+	if got := recall(""); !strings.Contains(got, "hakedis.md") {
+		t.Errorf("compact sonrası not yeniden gelmeli:\n%s", got)
 	}
 }

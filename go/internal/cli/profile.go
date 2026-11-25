@@ -39,23 +39,25 @@ type profilePart struct {
 
 // Output order. Priority for leftover budget is the same order: who the user
 // is, then their rules, then where the last session stopped, then open topics.
+// Kurallar.md is NOT here: rules hold in every session and every subagent,
+// so they travel on the native instruction channel — ~/.claude/CLAUDE.md
+// imports the file (see rules.go) — and a copy here would be paid twice.
 var profileParts = []profilePart{
-	{"Kimlik.md", "Kimlik", 0.08},
-	{"Kurallar.md", "Kurallar", 0.40},
-	{"Son-Oturum.md", "Son oturum", 0.15},
-	{"Konular.md", "Acik konular", 0.12},
+	{"Kimlik.md", "Kimlik", 0.20},
+	{"Son-Oturum.md", "Son oturumlar", 0.35},
+	{"Konular.md", "Acik konular", 0.25},
 }
+
+// profileFiles is every file of the package, for scaffolding.
+var profileFiles = []string{"Kimlik.md", "Kurallar.md", "Son-Oturum.md", "Konular.md"}
+
+// handoffCardsShown is how many of the newest handoff cards are injected.
+const handoffCardsShown = 2
 
 // profileNow is the clock the block reports; tests pin it.
 var profileNow = time.Now
 
-var (
-	htmlComment = regexp.MustCompile(`(?s)<!--.*?-->`)
-	scopeTag    = regexp.MustCompile(`(?i)\[(?:kapsam|scope)\s*:\s*([^\]]+)\]`)
-)
-
-// globalScopeWords mean "every project" in a scope tag.
-var globalScopeWords = map[string]bool{"genel": true, "global": true, "all": true, "herkes": true, "hepsi": true}
+var htmlComment = regexp.MustCompile(`(?s)<!--.*?-->`)
 
 // profileText reads one profile file without its frontmatter, HTML comments
 // (the templates' instructions) and top-level title.
@@ -83,44 +85,38 @@ func collapseBlankLines(s string) string {
 	return s
 }
 
-// scopedRules drops rules tagged for OTHER projects. A rule tagged
-// `[kapsam: yapit]` is shown only when the active project is yapit; untagged
-// and `[kapsam: genel]` rules are shown everywhere. Outside any project
-// (project == "") only untagged/global rules remain.
-func scopedRules(text, project string) string {
-	project = core.Fold(strings.TrimSpace(project))
-	var keep []string
-	for _, line := range strings.Split(text, "\n") {
-		m := scopeTag.FindStringSubmatch(line)
-		if m == nil {
-			keep = append(keep, line)
-			continue
-		}
-		for _, v := range strings.Split(m[1], ",") {
-			v = core.Fold(strings.TrimSpace(v))
-			if globalScopeWords[v] || (project != "" && v == project) {
-				keep = append(keep, line)
-				break
-			}
-		}
+// newestCards keeps the first n `## ` sections: cards are written newest on top.
+func newestCards(text string, n int) string {
+	cards := splitCards(text)
+	if len(cards) == 0 {
+		return text
 	}
-	return strings.TrimSpace(strings.Join(keep, "\n"))
+	if len(cards) > n {
+		cards = cards[:n]
+	}
+	return strings.Join(cards, "\n\n")
 }
 
-// newestCard is the first `## ` section: cards are written newest on top.
-func newestCard(text string) string {
-	start := strings.Index(text, "## ")
-	if start < 0 {
-		return text
+// splitCards returns the `## ` sections of a handoff file, in file order.
+func splitCards(text string) []string {
+	var cards []string
+	var cur []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			if len(cur) > 0 {
+				cards = append(cards, strings.TrimSpace(strings.Join(cur, "\n")))
+			}
+			cur = []string{line}
+			continue
+		}
+		if cur != nil {
+			cur = append(cur, line)
+		}
 	}
-	if start > 0 && text[start-1] != '\n' {
-		return text
+	if len(cur) > 0 {
+		cards = append(cards, strings.TrimSpace(strings.Join(cur, "\n")))
 	}
-	rest := text[start+3:]
-	if end := strings.Index(rest, "\n## "); end >= 0 {
-		return strings.TrimSpace(text[start : start+3+end])
-	}
-	return strings.TrimSpace(text[start:])
+	return cards
 }
 
 // topicsBrief keeps each topic's heading, status and next step.
@@ -165,8 +161,8 @@ func allocate(needs []int, budget int) []int {
 	return alloc
 }
 
-// clipText fits text into limit runes with an explicit marker. Rules keep
-// head AND tail: the newest rules are appended at the bottom.
+// clipText fits text into limit runes with an explicit marker; headTail keeps
+// both ends.
 func clipText(text string, limit int, headTail bool, source string) string {
 	r := []rune(text)
 	if len(r) <= limit {
@@ -187,7 +183,7 @@ func clipText(text string, limit int, headTail bool, source string) string {
 // ProfileBlock renders the identity package for the global layer. It returns
 // "" when the package is empty and onboard is false; with onboard it asks the
 // agent to get to know the user instead.
-func ProfileBlock(g store.Context, project, session string, budget int, onboard bool) string {
+func ProfileBlock(g store.Context, session string, budget int, onboard bool) string {
 	mem := store.TildePath(g.MemoryPath)
 	texts := make([]string, len(profileParts))
 	needs := make([]int, len(profileParts))
@@ -195,10 +191,8 @@ func ProfileBlock(g store.Context, project, session string, budget int, onboard 
 	for i, p := range profileParts {
 		t := profileText(g.MemoryPath, p.file)
 		switch p.file {
-		case "Kurallar.md":
-			t = scopedRules(t, project)
 		case "Son-Oturum.md":
-			t = newestCard(t)
+			t = newestCards(t, handoffCardsShown)
 		case "Konular.md":
 			t = topicsBrief(t)
 		}
@@ -235,33 +229,12 @@ func ProfileBlock(g store.Context, project, session string, budget int, onboard 
 			continue
 		}
 		source := mem + "/" + profileDir + "/" + p.file
-		sections = append(sections, "### "+p.title+"\n"+
-			clipText(texts[i], alloc[i], p.file == "Kurallar.md", source))
+		sections = append(sections, "### "+p.title+"\n"+clipText(texts[i], alloc[i], false, source))
 	}
-	sections = append(sections, "Bakim: kullanici bir seyi duzeltirse HEMEN `Kurallar.md`'ye tek satir kural + "+
-		"tek cumle gerekce (projeye ozelse satir basina `[kapsam: <proje>]`). Oturum sonunda "+
-		"`Son-Oturum.md`'nin EN USTUNE kendi kartini yaz: `## TARIH SAAT · etiket · "+sid+"` (yalniz kendi "+
-		"kartin; en cok 5 kart). `Konular.md` yerinde guncellenir. Dosyalar: `"+mem+"/"+profileDir+"/`.")
+	sections = append(sections, "Not: son oturum kartlarini kapanis kancasi yazar. Kullanici kalici bir "+
+		"duzeltme yaparsa `ctx rule \"kural — gerekce\"`; kimlik ve konular `"+mem+"/"+profileDir+
+		"/` altinda yerinde guncellenir.")
 	return strings.Join(sections, "\n\n")
-}
-
-// projectRulesBudget caps the rules a project session loads from the
-// personal layer: rules are the one part of the identity package that must be
-// in force everywhere — a rule the agent never read is a rule it cannot keep.
-const projectRulesBudget = 1500
-
-// ProjectRulesBlock is the personal layer's rules for a project session:
-// untagged and `[kapsam: genel]` rules plus those tagged for this project.
-// Identity, handoff cards and topics stay out (they cost every session and are
-// one continuity question away).
-func ProjectRulesBlock(g store.Context, project string) string {
-	rules := scopedRules(profileText(g.MemoryPath, "Kurallar.md"), project)
-	if rules == "" {
-		return ""
-	}
-	source := store.TildePath(g.MemoryPath) + "/" + profileDir + "/Kurallar.md"
-	return "KISISEL KURALLAR (her oturumda gecerli; kaynak `" + source + "`):\n" +
-		clipText(rules, projectRulesBudget, true, source)
 }
 
 // continuityPatterns are folded substrings of questions about continuity or
@@ -270,16 +243,21 @@ func ProjectRulesBlock(g store.Context, project string) string {
 var continuityPatterns = []string{
 	"nerede kal", "nerde kal", "nereden devam", "nerden devam", "kaldigimiz yer", "kaldigin yer",
 	"beni hatirl", "beni taniyor", "beni tanir mi", "hatirliyor musun", "hatirladin mi",
-	"en son ne yap", "son oturumda", "gecen sefer", "where were we", "remember me",
-	"catch me up", "pick up where", "where did we leave",
+	"dun ne yap", "en son ne yap", "ne yapiyorduk", "ne yapmistik", "yarim kalan",
+	"where were we", "remember me", "catch me up", "pick up where", "where did we leave",
+	"what were we doing", "continue where we left",
 }
 
 // isContinuityQuestion reports a user prompt asking where things stand or
 // whether the agent knows them. Synthetic prompts (harness notifications)
 // never count.
+//
+// "gecen sefer" / "son oturumda" are NOT patterns: they usually name a past
+// change to act on ("gecen sefer yazdigin fonksiyonu sil" — design review
+// 2026-11-25), and each false hit cost ~3K characters.
 func isContinuityQuestion(prompt string) bool {
 	p := strings.TrimSpace(prompt)
-	if strings.HasPrefix(p, "<task-notification>") || strings.HasPrefix(p, "<system-reminder>") {
+	if syntheticPrompt(p) {
 		return false
 	}
 	folded := core.Fold(p)

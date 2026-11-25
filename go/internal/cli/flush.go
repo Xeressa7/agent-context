@@ -220,10 +220,13 @@ func HookFlush(env Env, opts FlushOptions) int {
 	// `--transcript` exists for manual calls and tests. Empty or malformed
 	// stdin exits quietly — a hook NEVER breaks the session.
 	path, temp := opts.Transcript, ""
+	session, cwd := "", ""
 	if path == "" {
 		if raw, err := io.ReadAll(env.stdin()); err == nil && len(raw) > 0 {
 			var payload map[string]any
 			if json.Unmarshal(raw, &payload) == nil {
+				session, _ = payload["session_id"].(string)
+				cwd, _ = payload["cwd"].(string)
 				if s, _ := payload["transcript_path"].(string); s != "" {
 					path = s
 				} else if s, _ := payload["transcript"].(string); s != "" {
@@ -261,8 +264,26 @@ func HookFlush(env Env, opts FlushOptions) int {
 	default:
 		return 0
 	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	reason := opts.Reason
+	if reason == "" {
+		reason = "sessionend"
+	}
+	if reason == "precompact" && session != "" {
+		// The context is about to be summarised: notes recall said were "still
+		// in the context" will not be, and the continuity block may be needed
+		// again. Per-session markers start over.
+		resetSessionMarkers(session)
+	}
+
 	if len(turns) < flushMinTurns {
 		return 0 // too short to be worth capturing — correct, not an error
+	}
+	if reason == "sessionend" {
+		recordHandoff(opts.Repo, session, cwd, turns, now)
 	}
 
 	ctx, err := store.LoadContext(opts.Repo)
@@ -294,15 +315,7 @@ func HookFlush(env Env, opts FlushOptions) int {
 		}
 	}
 
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
 	stamp := now.Format("20060102-150405")
-	reason := opts.Reason
-	if reason == "" {
-		reason = "sessionend"
-	}
 	shown := len(turns)
 	if shown > flushTurnCap {
 		shown = flushTurnCap
@@ -318,6 +331,19 @@ func HookFlush(env Env, opts FlushOptions) int {
 		return 0
 	}
 	return 0
+}
+
+// resetSessionMarkers removes a session's temp markers: the recall seen-files
+// of the lead and every subagent, and the continuity-block marker.
+func resetSessionMarkers(session string) {
+	key := sessionKey(session)
+	for _, pattern := range []string{"ctx-recall-" + key + "*.txt", "ctx-prompt-" + key + ".txt"} {
+		if matches, err := filepath.Glob(filepath.Join(os.TempDir(), pattern)); err == nil {
+			for _, m := range matches {
+				os.Remove(m)
+			}
+		}
+	}
 }
 
 // pendingDigests lists the raw digests waiting to be turned into notes.

@@ -75,7 +75,7 @@ func TestHookIndexComposesProjectAndGlobal(t *testing.T) {
 	}
 	// Proje oturumunda kişisel katman yalnız bir referanstır: harita yok.
 	_, ref, _ := strings.Cut(ctx, "KISISEL KATMAN")
-	if strings.Contains(ref, "tarayici") || len(ref) > 300 {
+	if strings.Contains(ref, "tarayici") || len(ref) > 450 {
 		t.Errorf("kişisel katman proje oturumunda tek satır referans olmalı (%d karakter):\n%s", len(ref), ref)
 	}
 	if strings.Count(ctx, "KANONIK") != 1 {
