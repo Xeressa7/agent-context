@@ -173,3 +173,27 @@ func TestBootstrapDryRunReportsSkillsAndWritesNone(t *testing.T) {
 		t.Errorf("kuru koşum .claude yazmamalı (err=%v)", err)
 	}
 }
+
+// git çalıştırılabilir olmayan kancayı yalnız bir ipucuyla atlar ve commit
+// geçer: kalite kapısı kurulduğu yerde gerçekten koşmalı, eski 0644 kurulum da
+// ikinci koşumda onarılmalı.
+func TestQualityGateIsExecutable(t *testing.T) {
+	if isWindows() {
+		t.Skip("Windows'ta çalıştırma biti yok")
+	}
+	mem := t.TempDir()
+	gitOK(t, mem, "init", "--quiet")
+	installQualityGate(mem, true)
+	hook := filepath.Join(mem, ".githooks", "pre-commit")
+	info, err := os.Stat(hook)
+	if err != nil || info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("kanca çalıştırılabilir olmalı: %v %v", info.Mode(), err)
+	}
+	if err := os.Chmod(hook, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report := strings.Join(installQualityGate(mem, true), "\n")
+	if info, _ := os.Stat(hook); info.Mode().Perm()&0o100 == 0 || !strings.Contains(report, "calistirilabilir") {
+		t.Errorf("eski 0644 kurulum onarılmalı: %v\n%s", info.Mode(), report)
+	}
+}

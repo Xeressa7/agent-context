@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
@@ -299,6 +300,20 @@ func installQualityGate(memory string, write bool) []string {
 			writeText(target, text)
 		}
 		report = append(report, "+ .githooks/pre-commit")
+	}
+	// git SKIPS a hook that is not executable — with only a hint, and the
+	// commit goes through. writeText creates 0644, so the PII gate had never
+	// run in any memory set up by bootstrap; only yapit's, chmod'ed by hand,
+	// worked (found 2026-11-25). Windows has no exec bit; git runs it there.
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(target); err == nil && info.Mode().Perm()&0o111 == 0 {
+			if write {
+				os.Chmod(target, info.Mode().Perm()|0o755)
+			}
+			report = append(report, "+ .githooks/pre-commit calistirilabilir yapildi (git kancayi atliyordu)")
+		} else if !write && err != nil {
+			report = append(report, "+ .githooks/pre-commit calistirilabilir")
+		}
 	}
 
 	current := git(memory, "config", "--get", "core.hooksPath")
