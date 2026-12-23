@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -155,7 +156,7 @@ func readJSONL(path string) []map[string]any {
 // digestBody joins the last turns under the cap, always cutting at a TURN
 // BOUNDARY: slicing mid-character-count makes the conversation lie, because
 // half a sentence says something else.
-func digestBody(turns []turn) string {
+func digestBody(turns []turn) (string, int) {
 	sel := turns
 	if len(sel) > flushTurnCap {
 		sel = sel[len(sel)-flushTurnCap:]
@@ -173,7 +174,7 @@ func digestBody(turns []turn) string {
 	for i, j := 0, len(blocks)-1; i < j; i, j = i+1, j-1 {
 		blocks[i], blocks[j] = blocks[j], blocks[i]
 	}
-	return strings.Join(blocks, "\n\n")
+	return strings.Join(blocks, "\n\n"), len(blocks)
 }
 
 // FlushOptions carries what the close hook was told about the session.
@@ -186,27 +187,31 @@ type FlushOptions struct {
 }
 
 // hermesExport writes a Hermes session out to a temporary JSONL and returns
-// its path, or "" on any failure. `--redact` strips PII at the source.
+// its path, or "" on failure. The caller owns the private parent directory.
 func hermesExport(sessionID string) string {
 	bin, err := exec.LookPath("hermes")
 	if err != nil {
 		return ""
 	}
-	target := filepath.Join(os.TempDir(), "ctx-hermes-"+sessionID+".jsonl")
+	dir, err := os.MkdirTemp("", "ctx-hermes-*")
+	if err != nil {
+		return ""
+	}
+	target := filepath.Join(dir, "session.jsonl")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "sessions", "export", "--format", "jsonl",
 		"--session-id", sessionID, "--redact", "--yes", target)
-	if cmd.Run() != nil {
-		return ""
+	if cmd.Run() == nil {
+		if st, err := os.Lstat(target); err == nil && st.Mode().IsRegular() {
+			return target
+		}
 	}
-	if st, err := os.Stat(target); err != nil || st.IsDir() {
-		return ""
-	}
-	return target
+	os.RemoveAll(dir)
+	return ""
 }
 
-// HookFlush writes the raw session digest. Every failure path is silent.
+// HookFlush reports persistence errors on stderr without breaking the hook.
 func HookFlush(env Env, opts FlushOptions) int {
 	if os.Getenv(flushRecursionEnv) != "" {
 		return 0
@@ -237,7 +242,7 @@ func HookFlush(env Env, opts FlushOptions) int {
 					// supported interface beats parsing its schema, which would
 					// break silently the moment that schema changes.
 					if exported := hermesExport(s); exported != "" {
-						path, temp = exported, exported
+						path, temp = exported, filepath.Dir(exported)
 					}
 				}
 			}
@@ -246,9 +251,10 @@ func HookFlush(env Env, opts FlushOptions) int {
 	if path == "" {
 		return 0
 	}
-	opts.Transcript = path
 	if temp != "" {
-		defer os.Remove(temp)
+		defer os.RemoveAll(temp)
+	} else if !filepath.IsAbs(path) && filepath.IsAbs(cwd) {
+		path = filepath.Join(cwd, path)
 	}
 	if st, err := os.Stat(path); err != nil || st.IsDir() {
 		return 0
@@ -282,55 +288,96 @@ func HookFlush(env Env, opts FlushOptions) int {
 	if len(turns) < flushMinTurns {
 		return 0 // too short to be worth capturing — correct, not an error
 	}
+	if session == "" {
+		// Manual calls have no ID. Never put the full path in a card.
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			if env.Err != nil {
+				env.errorf("UYARI: Dökümün tam yolu belirlenemedi.\n")
+			}
+			return 0
+		}
+		if real, err := filepath.EvalSymlinks(absolute); err == nil {
+			absolute = real
+		}
+		session = sessionKey(tool + "\x00" + absolute)
+	}
 	if reason == "sessionend" {
-		recordHandoff(opts.Repo, session, cwd, turns, now)
+		if err := recordHandoff(opts.Repo, session, cwd, turns, now); err != nil && env.Err != nil {
+			env.errorf("UYARI: Son-Oturum.md yazılamadı: %v\n", err)
+		}
 	}
 
 	ctx, err := store.LoadContext(opts.Repo)
 	if err != nil {
 		return 0
 	}
-	dir := filepath.Join(ctx.MemoryPath, filepath.FromSlash(flushDir))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return 0
-	}
-	prunePending(dir, store.MemoryConfig(ctx.MemoryPath).Int("pending_keep_days", pendingKeepDays), opts.Now)
-
-	// The same transcript at the same length is not written twice (SessionEnd
-	// and PreCompact can fire back to back).
-	sig := filepath.Base(opts.Transcript) + "·" + strconv.Itoa(len(turns))
-	if existing, err := filepath.Glob(filepath.Join(dir, "*.md")); err == nil {
-		for _, old := range existing {
-			b, readErr := os.ReadFile(old)
-			if readErr != nil {
-				continue
-			}
-			head := string(b)
-			if len(head) > 400 {
-				head = head[:400]
-			}
-			if strings.Contains(head, sig) {
-				return 0
-			}
-		}
-	}
-
-	stamp := now.Format("20060102-150405")
-	shown := len(turns)
-	if shown > flushTurnCap {
-		shown = flushTurnCap
-	}
-	body := "<!-- ctx:flush imza=" + sig + " sebep=" + reason + " -->\n" +
-		"# Kaydedilmemis oturum dokumu — " + stamp + "\n\n" +
-		"Arac: `" + tool + "` · kaynak: `" + filepath.Base(opts.Transcript) + "` · " +
-		strconv.Itoa(len(turns)) + " tur (son " + strconv.Itoa(shown) + " tanesi asagida).\n\n" +
-		"Bu HAM dokumdur, not degildir. Kalici bulgu varsa uygun klasore yaz,\n" +
-		"sonra `ctx close --note <yol>` calistir ve bu dosyayi SIL.\n\n---\n\n" +
-		digestBody(turns) + "\n"
-	if os.WriteFile(filepath.Join(dir, tool+"-"+stamp+".md"), []byte(body), 0o644) != nil {
-		return 0
+	if err := writePending(ctx.MemoryPath, tool, session, path, reason, turns, now); err != nil && env.Err != nil {
+		env.errorf("UYARI: .pending yazılamadı: %v\n", err)
 	}
 	return 0
+}
+
+func writePending(memory, tool, session, path, reason string, turns []turn, now time.Time) error {
+	// Frame each field before clipping. Neither the timestamp nor hook reason identifies a retry.
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%s%d:%s", len(tool), tool, len(session), session)
+	for _, t := range turns {
+		fmt.Fprintf(h, "%d:%s%d:%s", len(t.who), t.who, len(t.text), t.text)
+	}
+	sig := fmt.Sprintf("%x", h.Sum(nil))
+	stamp := now.Format("20060102-150405")
+	digest, shown := digestBody(turns)
+	// Old Markdown lacks framing: a clipped tail or extra turn-like boundary is ambiguous.
+	canVerify := shown == len(turns) && strings.Count(digest, "\n\n**") == shown-1
+	count := strconv.Itoa(len(turns))
+	legacy := filepath.Base(path) + "·" + count
+	previous := sessionKey(tool + "\x00" + session + "\x00" + count)
+	body := "<!-- ctx:flush imza=" + sig + " sebep=" + reason + " -->\n" +
+		"# Kaydedilmemis oturum dokumu — " + stamp + "\n\n" +
+		"Arac: `" + tool + "` · kaynak: `" + filepath.Base(path) + "` · " +
+		count + " tur (son " + strconv.Itoa(shown) + " tanesi asagida).\n\n" +
+		"Bu HAM dokumdur, not degildir. Kalici bulgu varsa uygun klasore yaz,\n" +
+		"sonra `ctx close --note <yol>` calistir ve bu dosyayi SIL.\n\n---\n\n" +
+		digest + "\n"
+	dir := filepath.Join(memory, filepath.FromSlash(flushDir))
+	keep := store.MemoryConfig(memory).Int("pending_keep_days", pendingKeepDays)
+	return withFlushLock(dir, func() error {
+		prunePending(dir, keep, now)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		suffix := "-" + sig + ".md"
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasPrefix(name, tool+"-") || !strings.HasSuffix(name, ".md") || !entry.Type().IsRegular() {
+				continue
+			}
+			if strings.HasSuffix(name, suffix) {
+				return nil
+			}
+			oldName := len(name) == len(tool+"-"+stamp+".md") || strings.HasSuffix(name, "-"+previous+".md")
+			if canVerify && oldName && matchesLegacyDigest(filepath.Join(dir, name), legacy, previous, digest) {
+				return nil
+			}
+		}
+		return writeFlushFile(filepath.Join(dir, tool+"-"+stamp+suffix), body)
+	})
+}
+
+func matchesLegacyDigest(path, legacy, previous, digest string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	first, rest, _ := strings.Cut(string(raw), "\n")
+	sig, _, ok := strings.Cut(first, " sebep=")
+	if !ok || (sig != "<!-- ctx:flush imza="+legacy && sig != "<!-- ctx:flush imza="+previous) {
+		return false
+	}
+	_, body, found := strings.Cut(rest, "\n---\n\n")
+	return found && body == digest+"\n"
 }
 
 // resetSessionMarkers removes a session's temp markers: the recall seen-files

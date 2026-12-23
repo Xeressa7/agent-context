@@ -24,10 +24,7 @@ const handoffKeep = 5
 
 // handoffCard renders one card. Prompts are clipped single lines.
 func handoffCard(label, session, where, head string, first, last string, now time.Time) string {
-	sid := session
-	if len(sid) > 8 {
-		sid = sid[:8]
-	}
+	sid := session[:min(8, len(session))]
 	if sid == "" {
 		sid = "?"
 	}
@@ -88,24 +85,34 @@ func syntheticPrompt(p string) bool {
 // older card of the same session and keeping the newest handoffKeep.
 func writeHandoffCard(memory, card, session string) error {
 	path := filepath.Join(memory, profileDir, "Son-Oturum.md")
+	return withFlushLock(filepath.Dir(path), func() error {
+		return updateHandoff(path, card, session)
+	})
+}
+
+func updateHandoff(path, card, session string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	text := normalizeNewlines(string(raw))
 	preamble := text
-	if i := strings.Index(text, "\n## "); i >= 0 {
-		preamble = text[:i]
-	} else if strings.HasPrefix(text, "## ") {
+	if strings.HasPrefix(text, "## ") {
 		preamble = ""
+	} else if i := strings.Index(text, "\n## "); i >= 0 {
+		preamble = text[:i]
 	}
-	sid := session
-	if len(sid) > 8 {
-		sid = sid[:8]
+	// The visible prefix alone is not unique (e.g. date-based session IDs).
+	marker := "<!-- ctx:session=" + sessionKey(session) + " -->"
+	if session != "" {
+		heading, body, _ := strings.Cut(card, "\n")
+		card = heading + "\n" + marker + "\n" + body
 	}
 	cards := []string{card}
 	for _, c := range splitCards(text) {
-		if sid != "" && strings.HasSuffix(strings.SplitN(c, "\n", 2)[0], " · "+sid) {
+		_, body, _ := strings.Cut(c, "\n")
+		line, _, _ := strings.Cut(body, "\n")
+		if session != "" && line == marker {
 			continue // this session's older card is replaced
 		}
 		cards = append(cards, c)
@@ -118,21 +125,18 @@ func writeHandoffCard(memory, card, session string) error {
 		preamble = "# Son oturum"
 	}
 	out := preamble + "\n\n" + strings.Join(cards, "\n\n") + "\n"
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(out), 0o644)
+	return writeFlushFile(path, out)
 }
 
-// recordHandoff is called by the SessionEnd flush. Silent on every failure.
-func recordHandoff(repo, session, cwd string, turns []turn, now time.Time) {
+// recordHandoff is called by the SessionEnd flush.
+func recordHandoff(repo, session, cwd string, turns []turn, now time.Time) error {
 	g, ok := store.GlobalContext()
 	if !ok {
-		return
+		return nil
 	}
 	first, last := userPrompts(turns)
 	if first == "" {
-		return
+		return nil
 	}
 	start := repo
 	if start == "" {
@@ -149,7 +153,7 @@ func recordHandoff(repo, session, cwd string, turns []turn, now time.Time) {
 	if cwd != "" {
 		where = store.TildePath(cwd)
 	}
-	writeHandoffCard(g.MemoryPath, handoffCard(label, session, where, head, first, last, now), session)
+	return writeHandoffCard(g.MemoryPath, handoffCard(label, session, where, head, first, last, now), session)
 }
 
 // sessionKey is the hash prefix used for per-session temp markers.
