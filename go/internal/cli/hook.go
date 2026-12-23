@@ -109,11 +109,14 @@ func HookIndex(env Env, repo string) int {
 			}
 		}
 	}
-	sections = append(sections, tail...)
-	if len(sections) == 0 {
+	if len(sections) == 0 && len(tail) == 0 {
 		return 0 // manuel profil: oturum haritasız açılır
 	}
-	out, err := hookOutput(fitEnvelope(strings.Join(sections, sectionSep)))
+	suffix := strings.Join(tail, sectionSep)
+	if len(sections) > 0 && suffix != "" {
+		suffix = sectionSep + suffix
+	}
+	out, err := hookOutput(fitWithTail(strings.Join(sections, sectionSep), suffix))
 	if err != nil {
 		return 0
 	}
@@ -138,16 +141,25 @@ const sectionSep = "\n\n---\n\n"
 // alone over budget), the text is cut at a line boundary with a marker
 // rather than letting the harness truncate it silently.
 func fitEnvelope(text string) string {
-	r := []rune(text)
-	if len(r) <= envelopeBudget+500 {
-		return text
+	return fitWithTail(text, "")
+}
+
+// Reserve the personal reference before trimming an oversized project map.
+func fitWithTail(text, tail string) string {
+	if len([]rune(tail)) > envelopeBudget/2 {
+		text, tail = text+tail, ""
 	}
-	cut := string(r[:envelopeBudget])
+	r := []rune(text)
+	budget := envelopeBudget - len([]rune(tail))
+	if len(r) <= budget {
+		return text + tail
+	}
+	marker := "\n\n[... baglam tavani (" + itoa(envelopeBudget) + " karakter) asildi, kesildi — tam harita `ctx index`, arama `ctx search`]"
+	cut := string(r[:budget-len([]rune(marker))])
 	if i := strings.LastIndex(cut, "\n"); i > 0 {
 		cut = cut[:i]
 	}
-	return cut + "\n\n[... baglam tavani (" + itoa(envelopeBudget) + " karakter) asildi, kesildi — " +
-		"tam harita `ctx index`, arama `ctx search`]"
+	return cut + marker + tail
 }
 
 // globalIndexBudget caps the global layer's map INSIDE a project session. It is

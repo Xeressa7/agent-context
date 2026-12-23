@@ -60,6 +60,15 @@ func hookContext(t *testing.T, out string) string {
 	return zarf["hookSpecificOutput"].(map[string]any)["additionalContext"].(string)
 }
 
+func TestOversizedProjectKeepsPersonalReference(t *testing.T) {
+	ref := "KISISEL KATMAN: ctx recap --layer genel"
+	project := "KANONIK\n" + strings.Repeat("ş", 9700)
+	got := fitWithTail(project, sectionSep+ref)
+	if !strings.HasPrefix(got, "KANONIK") || !strings.HasSuffix(got, ref) || len([]rune(got)) > envelopeBudget {
+		t.Fatalf("kişisel referans veya bağlam bütçesi kayboldu: %d", len([]rune(got)))
+	}
+}
+
 func TestHookIndexComposesProjectAndGlobal(t *testing.T) {
 	home, _ := globalHome(t)
 	proj := globalProject(t, home, "")
