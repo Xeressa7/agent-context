@@ -84,6 +84,50 @@ func TestSearchTopAndMin(t *testing.T) {
 	}
 }
 
+func TestSearchTurkishNaturalQuery(t *testing.T) {
+	repo := searchArea(t, searchManifest)
+	mem := filepath.Join(repo, "..", "mem")
+	writeFile(t, filepath.Join(mem, "facts", "klavye.md"),
+		"---\ntitle: Klavye\ndescription: klavye kısayolları\nstatus: active\nupdated: 2026-08-13\n---\n\nKlavye kısayolları burada.\n")
+	writeFile(t, filepath.Join(mem, "facts", "masaustu.md"),
+		"---\ntitle: Masaüstü bağlantısı\ndescription: masaüstü ayarları\nstatus: active\nupdated: 2026-08-13\n---\n\nMasaüstü ayarları ve bağlanma adımları.\n")
+	writeFile(t, filepath.Join(mem, "facts", "servis.md"),
+		"---\ntitle: Servis\ndescription: device servis\nstatus: active\nupdated: 2026-08-13\n---\n\ndevice evrak event kayıtları\n")
+
+	cases := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"ekli sorgu", "klavyemin", "facts/klavye.md"},
+		{"masaustu", "masaüstüne", "facts/masaustu.md"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, out, _ := testEnv()
+			if code := Search(env, SearchOptions{Repo: repo, Query: tc.query, Top: 8}); code != 0 {
+				t.Fatalf("exit = %d", code)
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if len(lines) == 0 || !strings.HasPrefix(lines[0], tc.want) {
+				t.Errorf("%q için ilk sonuç %s olmalı:\n%s", tc.query, tc.want, out.String())
+			}
+		})
+	}
+
+	env, out, _ := testEnv()
+	if code := Search(env, SearchOptions{Repo: repo, Query: "ev masaüstüne nasıl bağlanırım", Top: 8}); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "facts/masaustu.md") {
+		t.Errorf("doğal Türkçe sorguda masaüstü ilk sırada olmalı:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "facts/servis.md") {
+		t.Errorf("kısa 'ev' kelimesi alt dizeyle servis notunu getirmemeli:\n%s", out.String())
+	}
+}
+
 func TestSearchErrors(t *testing.T) {
 	env, out, _ := testEnv()
 	if code := Search(env, SearchOptions{Repo: t.TempDir(), Query: "x", Top: 8}); code != 2 {

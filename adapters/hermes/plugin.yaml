@@ -1,0 +1,21 @@
+name: agent-context
+kind: standalone
+version: "0.1.0"
+description: >-
+  Thin bridge to the agent-context `ctx` CLI. Injects the project/personal
+  memory map once at session start and appends recalled notes after file
+  reads/edits. Optional, default-off session-end raw digest handoff.
+author: agent-context
+provides_tools: []
+provides_hooks:
+  - pre_llm_call
+  - transform_tool_result
+  - on_session_finalize
+config_schema:
+  ctx_bin:
+    type: str
+    description: "Absolute path to the ctx executable. Empty uses ~/.local/bin/ctx (never PATH); an invalid explicit value is skipped, never falls back."
+  flush_on_finalize:
+    type: bool
+    default: false
+    description: "Opt-in: run `ctx hook flush --tool hermes` on session finalize (redacted raw digest; default off)."

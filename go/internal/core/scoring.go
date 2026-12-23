@@ -125,10 +125,16 @@ func ScoreNote(n Note, words []string, phrase string) (Score, bool) {
 		"govde":     Fold(n.Body),
 	}
 
-	hit := func(spec fieldSpec, needle string) bool {
+	hit := func(spec fieldSpec, needle string, stem bool) bool {
 		v := fields[spec.Key]
 		if spec.Mode == modeEqual {
 			return needle == v
+		}
+		if stem {
+			return containsStemWord(v, needle)
+		}
+		if isShortTerm(needle) {
+			return containsWholeWord(v, needle)
 		}
 		return strings.Contains(v, needle)
 	}
@@ -137,19 +143,46 @@ func ScoreNote(n Note, words []string, phrase string) (Score, bool) {
 	matched := 0
 	var reasonOrder []string
 	seen := map[string]bool{}
+	addReason := func(label string) {
+		if !seen[label] {
+			seen[label] = true
+			reasonOrder = append(reasonOrder, label)
+		}
+	}
 
 	for _, w := range words {
+		terms := wordTerms(w)
+		// The literal term always wins; a suffix-derived root is only a fallback
+		// and scores below the term it came from.
+		found := false
 		for _, spec := range fieldSpecs {
-			if !hit(spec, w) {
+			if !hit(spec, w, false) {
 				continue
 			}
 			raw += spec.Weight
 			matched++
-			if !seen[spec.Label] {
-				seen[spec.Label] = true
-				reasonOrder = append(reasonOrder, spec.Label)
+			addReason(spec.Label)
+			found = true
+			break
+		}
+		if found || len(terms) < 2 {
+			continue
+		}
+		for _, spec := range fieldSpecs {
+			hitStem := false
+			for _, stem := range terms[1:] {
+				if hit(spec, stem, true) {
+					hitStem = true
+					break
+				}
 			}
-			break // highest-weighted field only
+			if !hitStem {
+				continue
+			}
+			raw += spec.Weight * 3 / 4
+			matched++
+			addReason(spec.Label)
+			break
 		}
 	}
 
@@ -162,7 +195,7 @@ func ScoreNote(n Note, words []string, phrase string) (Score, bool) {
 
 	if phrase != "" && len(words) > 1 {
 		for _, spec := range fieldSpecs {
-			if !hit(spec, phrase) {
+			if !hit(spec, phrase, false) {
 				continue
 			}
 			value += float64(spec.Weight)

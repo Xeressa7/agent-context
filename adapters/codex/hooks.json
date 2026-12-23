@@ -1,0 +1,32 @@
+{
+  "description": "agent-context (ctx) memory hooks for Codex CLI",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent_context.py",
+            "statusMessage": "Hafıza haritası yükleniyor...",
+            "additionalContextLimit": 5000,
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent_context.py",
+            "statusMessage": "Hafıza taranıyor...",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
