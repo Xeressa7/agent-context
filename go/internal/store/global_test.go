@@ -64,6 +64,41 @@ func TestLoadContextFallsBackToGlobal(t *testing.T) {
 	}
 }
 
+// Genel katman symlink'le gösterilse bile manifestin gerçek hafıza kökü
+// korunmalı: aksi halde dönen genel bağlam symlink yolunu taşır ve not
+// araması kök symlink'ini izleyemeyen yürüyüşte boş döner.
+func TestLoadContextSymlinkGlobalKeepsManifestMemory(t *testing.T) {
+	root := t.TempDir()
+	mem := filepath.Join(root, "mem")
+	write(t, filepath.Join(mem, "domain", "x.md"), "---\ntitle: X\n---\n\ngovde\n")
+	link := filepath.Join(root, "memlink")
+	if err := os.Symlink(mem, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	t.Setenv("CTX_GLOBAL", link)
+
+	proj := filepath.Join(root, "proje")
+	write(t, filepath.Join(proj, ManifestName), "project: p\nmemory_path: "+filepath.ToSlash(mem)+"\n")
+
+	ctx, err := LoadContext(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Layer != LayerGlobal {
+		t.Fatalf("aynı dizini gösteren manifest genel katman dönmeliydi: %+v", ctx)
+	}
+	if ctx.MemoryPath != mem {
+		t.Errorf("MemoryPath = %q, manifestin çözdüğü yol %q olmalı", ctx.MemoryPath, mem)
+	}
+	notes, err := LoadNotes(ctx.MemoryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || notes[0].Rel != "domain/x.md" {
+		t.Fatalf("LoadNotes(%q) = %+v, tek not beklenirdi", ctx.MemoryPath, notes)
+	}
+}
+
 func TestLayersProjectPlusGlobal(t *testing.T) {
 	mem := globalArea(t)
 	root := t.TempDir()

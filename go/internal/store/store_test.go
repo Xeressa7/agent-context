@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Xeressa7/agent-context/go/internal/core"
 )
 
 func write(t *testing.T, path, text string) {
@@ -110,6 +112,57 @@ func TestLoadContextErrors(t *testing.T) {
 	}
 }
 
+// Symlink ve hedefi aynı dizindir; harf farkı ise Linux'ta iki ayrı dizindir.
+func TestSamePath(t *testing.T) {
+	root := t.TempDir()
+	gercek := filepath.Join(root, "hafiza")
+	if err := os.MkdirAll(gercek, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(gercek, gercek) {
+		t.Error("aynı yol kendisiyle eşit olmalı")
+	}
+
+	link := filepath.Join(root, "baglanti")
+	if err := os.Symlink(gercek, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	if !samePath(gercek, link) {
+		t.Error("symlink hedefiyle aynı dizini göstermeli")
+	}
+
+	// Linux'ta yalnız harf farkı olan iki mevcut dizin farklıdır.
+	ust := filepath.Join(root, "Mem")
+	alt := filepath.Join(root, "mem")
+	if err := os.MkdirAll(filepath.Join(ust, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(alt, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fu, _ := os.Stat(ust)
+	fa, _ := os.Stat(alt)
+	if os.SameFile(fu, fa) {
+		t.Skip("dosya sistemi harf duyarsız; Linux dalı burada ölçülemez")
+	}
+	if samePath(ust, alt) {
+		t.Error("Linux'ta harf farkı olan iki ayrı dizin eşit sayılmamalı")
+	}
+	if samePath(ust, filepath.Join(root, "MeM")) {
+		t.Error("var olmayan harf farklı yol da eşit olmamalı (Linux)")
+	}
+
+	// Windows dalı: yollar yokken temizlenmiş abs yollar harf duyarsız kıyaslanır.
+	yokA := filepath.Join(root, "YokA")
+	yokB := filepath.Join(root, "yoka")
+	if samePathFold(yokA, yokB, false) {
+		t.Error("Linux kuralında temelsiz yollar birebir kıyaslanmalı")
+	}
+	if !samePathFold(yokA, yokB, true) {
+		t.Error("Windows kuralında temelsiz yollar harf duyarsız kıyaslanmalı")
+	}
+}
+
 func TestWalkNotesSkipsAndSorts(t *testing.T) {
 	mem := t.TempDir()
 	write(t, filepath.Join(mem, "README.md"), "scaffolding")
@@ -137,6 +190,161 @@ func TestWalkNotesSkipsAndSorts(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("walked %v, want %v", got, want)
 		}
+	}
+}
+
+// Kök dışını gösteren .md symlink'i not olarak listelenip okunmamalı; kök
+// dışındaki dosya hafızaya ait değildir. Gerçek not ve gerçek alt dizin kalır.
+func TestWalkNotesSkipsSymlinks(t *testing.T) {
+	mem := t.TempDir()
+	dis := t.TempDir()
+	outsideFile := filepath.Join(dis, "gizli.md")
+	write(t, outsideFile, "kök dışı not")
+	write(t, filepath.Join(dis, "kutu", "x.md"), "dizin içi")
+	write(t, filepath.Join(mem, "domain", "gercek.md"), "gerçek not")
+	write(t, filepath.Join(mem, "alt", "c.md"), "alt not")
+
+	if err := os.Symlink(outsideFile, filepath.Join(mem, "domain", "sizan.md")); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dis, "kutu"), filepath.Join(mem, "sizandir")); err != nil {
+		t.Skipf("dizin symlink'i kurulamadı: %v", err)
+	}
+
+	notes, err := WalkNotes(mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(notes))
+	for i, n := range notes {
+		got[i] = n.Rel
+	}
+	want := []string{"alt/c.md", "domain/gercek.md"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("WalkNotes = %v, want %v (symlink'li girdiler atlanmalı)", got, want)
+	}
+
+	loaded, err := LoadNotes(mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded) != 2 {
+		t.Fatalf("LoadNotes %d not döndü, symlink'ler okunmamalı: %+v", len(loaded), loaded)
+	}
+	for _, n := range loaded {
+		if n.Rel == "domain/sizan.md" || filepath.Base(filepath.Dir(n.Abs)) == "sizandir" {
+			t.Errorf("symlink notu yüklendi: %s", n.Rel)
+		}
+	}
+}
+
+// Kökün kendisi bir symlink olduğunda bile hafıza taranabilmeli: genel katman
+// symlink yoluyla yapılandırılmış olabilir. Göreli yollar aynı ağaçtan gelir.
+func TestWalkNotesSymlinkRoot(t *testing.T) {
+	real := t.TempDir()
+	write(t, filepath.Join(real, "domain", "n.md"), "---\ntitle: N\n---\n\ngovde\n")
+	link := filepath.Join(t.TempDir(), "hafizalink")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+
+	notes, err := WalkNotes(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || notes[0].Rel != "domain/n.md" {
+		t.Fatalf("WalkNotes(symlink kök) = %+v, domain/n.md beklenirdi", notes)
+	}
+	loaded, err := LoadNotes(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded) != 1 || loaded[0].Rel != "domain/n.md" {
+		t.Fatalf("LoadNotes(symlink kök) = %+v, tek not beklenirdi", loaded)
+	}
+}
+
+// Symlink olmayan normal kökte davranış değişmemeli.
+func TestWalkNotesPlainRootUnchanged(t *testing.T) {
+	mem := t.TempDir()
+	write(t, filepath.Join(mem, "domain", "a.md"), "---\ntitle: A\n---\n\ngovde\n")
+	notes, err := WalkNotes(mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || notes[0].Rel != "domain/a.md" {
+		t.Fatalf("WalkNotes(normal kök) = %+v", notes)
+	}
+	if notes[0].Abs != filepath.Join(mem, "domain", "a.md") {
+		t.Errorf("Abs = %q, beklenen %q", notes[0].Abs, filepath.Join(mem, "domain", "a.md"))
+	}
+}
+
+// Kırık kök symlink sessizce boş hafıza döndürmemeli; hata çağırana gitmeli.
+func TestWalkNotesBrokenSymlinkRootErrors(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "kirik")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "olmayan"), link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	if notes, err := WalkNotes(link); err == nil {
+		t.Errorf("WalkNotes(kırık symlink kök) hata dönmeli, döndü: %+v", notes)
+	}
+	if notes, err := LoadNotes(link); err == nil {
+		t.Errorf("LoadNotes(kırık symlink kök) hata dönmeli, döndü: %+v", notes)
+	}
+}
+
+// Symlink döngüsü de hata olmalı, sessiz boş sonuç değil.
+func TestWalkNotesSymlinkLoopRootErrors(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	b := filepath.Join(root, "b")
+	if err := os.Symlink(b, a); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	if notes, err := WalkNotes(a); err == nil {
+		t.Errorf("WalkNotes(döngü symlink kök) hata dönmeli, döndü: %+v", notes)
+	}
+	if notes, err := LoadNotes(a); err == nil {
+		t.Errorf("LoadNotes(döngü symlink kök) hata dönmeli, döndü: %+v", notes)
+	}
+}
+
+// Manifest köşeli listesindeki tırnaklı öğe tek etiket olmalı; not tarafıyla
+// aynı biçim. Aksi halde scope eşleşmesi sessizce düşer.
+func TestParseManifestQuotedListItem(t *testing.T) {
+	m := ParseManifest("scope: ['alpha, beta']\n")
+	got := m.List("scope")
+	if len(got) != 1 || got[0] != "alpha, beta" {
+		t.Fatalf("List(scope) = %v, want [alpha, beta]", got)
+	}
+	items := m["scope"].Items
+	if len(items) != 1 || items[0] != "alpha, beta" {
+		t.Fatalf("Items = %v, want [alpha, beta]", items)
+	}
+	// Basit, boşluklu, yorumlu ve boş liste davranışı aynı kalmalı.
+	if got := ParseManifest("scope: [a, b]\n").List("scope"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Errorf("simple list = %v, want [a b]", got)
+	}
+	if got := ParseManifest("scope: [ 'a' , b ] # yorum\n").List("scope"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Errorf("spaced/commented list = %v, want [a b]", got)
+	}
+	if got := ParseManifest("scope: []\n").List("scope"); len(got) != 0 {
+		t.Errorf("empty list = %v, want empty", got)
+	}
+}
+
+// Uçtan uca: not front matter'ındaki tırnaklı scope ile manifestteki aynı
+// değer core.Visible eşleşmeli.
+func TestQuotedScopeMatchesManifestScope(t *testing.T) {
+	note := core.ParseFrontMatter("---\nscope: ['alpha, beta']\n---\n\ngovde\n")
+	manifest := ParseManifest("scope: ['alpha, beta']\n")
+	if !core.Visible(note, RepoScope(manifest), false) {
+		t.Fatalf("note scope %q manifest scope %v ile eşleşmedi",
+			note["scope"], RepoScope(manifest))
 	}
 }
 

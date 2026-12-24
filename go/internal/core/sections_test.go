@@ -48,3 +48,80 @@ func TestHasCurrentSectionAndHeadings(t *testing.T) {
 		t.Errorf("basliklar (tarihce haric) = %q", h)
 	}
 }
+
+func TestFencedCodeBlocksAreNotSectionBoundaries(t *testing.T) {
+	body := "## Geçerli\n" +
+		"```\n" +
+		"## Tarihçe\n" +
+		"kod-tarihce\n" +
+		"## Geçerli kopya\n" +
+		"```\n" +
+		"## Son\n" +
+		"~~~md\n" +
+		"## Tarihçe\n" +
+		"tilde-tarihce\n" +
+		"~~~\n" +
+		"son-satir\n"
+	got := CurrentBody(body)
+	for _, kept := range []string{"kod-tarihce", "tilde-tarihce", "## Son", "son-satir"} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("fenced blok icindeki baslik bolum sayilmamali, %q kalmali:\n%s", kept, got)
+		}
+	}
+	if HasCurrentSection("```\n## Geçerli\n```\n") {
+		t.Error("fenced icindeki ## Geçerli bolum sayilmamali")
+	}
+	if !HasCurrentSection("```\n## Geçerli\n```\n## Geçerli\nx\n") {
+		t.Error("fence sonrasi gercek ## Geçerli taninmali")
+	}
+	if h := strings.Join(Headings(body), "|"); h != "Geçerli|Son" {
+		t.Errorf("fenced basliklar Headings'e girmemeli: %q", h)
+	}
+}
+
+func TestFenceNeedsMatchingLengthAndChar(t *testing.T) {
+	body := "## A\n" +
+		"````\n" +
+		"```\n" +
+		"## Tarihçe\n" +
+		"gizli-kod\n" +
+		"````\n" +
+		"## B\n" +
+		"~~~\n" +
+		"````\n" +
+		"## Tarihçe\n" +
+		"tilde-icinde\n" +
+		"~~~\n" +
+		"## C\n"
+	got := CurrentBody(body)
+	for _, kept := range []string{"gizli-kod", "tilde-icinde", "## C"} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("uygun uzunlukta kapanis beklenirken %q kalmali:\n%s", kept, got)
+		}
+	}
+	if h := strings.Join(Headings(body), "|"); h != "A|B|C" {
+		t.Errorf("fence icindeki basliklar sizmamali: %q", h)
+	}
+}
+
+func TestBacktickFenceInfoCannotContainBacktick(t *testing.T) {
+	body := "```foo`\n" +
+		"## Tarihçe\n" +
+		"gercek-tarihce\n" +
+		"## Son\n" +
+		"kalir\n"
+	got := CurrentBody(body)
+	if strings.Contains(got, "gercek-tarihce") {
+		t.Errorf("gecersiz backtick acilisi sonraki ## Tarihçe'yi gizlememeli:\n%s", got)
+	}
+	if !strings.Contains(got, "## Son") {
+		t.Errorf("sonraki gercek baslik korunmali:\n%s", got)
+	}
+	if !HasCurrentSection("```foo`\n## Geçerli\nx\n") {
+		t.Error("gecersiz backtick acilisindan sonraki ## Geçerli bolum sayilmali")
+	}
+	// Tilde fence'te info satirinda backtick serbesttir.
+	if HasCurrentSection("~~~foo`\n## Geçerli\nx\n") {
+		t.Error("tilde fence icindeki ## Geçerli bolum sayilmamali")
+	}
+}

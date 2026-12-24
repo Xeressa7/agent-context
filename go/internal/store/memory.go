@@ -68,18 +68,32 @@ type NoteFile struct {
 // does. Written down because it is a real (if narrow) seam between the two
 // implementations.
 func WalkNotes(memory string) ([]NoteFile, error) {
-	skip := SkipDirs(memory)
+	// Kök bir symlink olabilir (ör. genel katman symlink yoluyla tanımlı);
+	// WalkDir kök symlink'ini izlemez, bu yüzden kökü önce çöz. Kırık veya
+	// döngülü symlink'te hatayı yutmak sessiz boş hafızaya yol açar; hatayı
+	// çağırana döndür. Normal dizin/yol ve eksik kök davranışı değişmez.
+	root, err := filepath.EvalSymlinks(memory)
+	if err != nil {
+		return nil, err
+	}
+	skip := SkipDirs(root)
 	var notes []NoteFile
 
-	err := filepath.WalkDir(memory, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, relErr := filepath.Rel(memory, path)
+		rel, relErr := filepath.Rel(root, path)
 		if relErr != nil {
 			return relErr
 		}
 		if rel == "." {
+			return nil
+		}
+		// Symlink girdiler hafıza kökünün dışını gösterebilir; ne not ne de
+		// alt dizin olarak kabul edilirler. WalkDir zaten dizin symlink'ine
+		// inmez, dosya symlink'i ise NoteFile gibi okunurdu.
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {

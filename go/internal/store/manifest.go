@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -83,8 +84,7 @@ func (m Manifest) Int(key string, def int) int {
 // ParseManifest reads the flat `key: value` format with one level of nesting.
 //
 // Comment stripping is naive by design (everything after the first '#' goes):
-// the format has no quoted strings, so there is no case where a '#' inside a
-// value is meaningful.
+// list items may be quoted, but a '#' inside a value is not treated as data.
 func ParseManifest(text string) Manifest {
 	data := Manifest{}
 	parent := ""
@@ -103,11 +103,10 @@ func ParseManifest(text string) Manifest {
 		value := Value{Text: rest}
 		if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
 			value.IsList = true
-			for _, p := range strings.Split(rest[1:len(rest)-1], ",") {
-				if s := strings.TrimSpace(p); s != "" {
-					value.Items = append(value.Items, s)
-				}
-			}
+			// Not tarafıyla aynı kural: tırnak dışı virgüllerde böl, tırnakları
+			// çöz. Ham Split(",") `['alpha, beta']` öğesini ikiye bölüp
+			// Visible eşleşmesini sessizce bozuyordu.
+			value.Items = core.SplitList(rest[1 : len(rest)-1])
 		}
 
 		if indented && parent != "" {
@@ -219,7 +218,10 @@ func loadProject(start string) (Context, error) {
 		return Context{}, fmt.Errorf("%s icinde memory_path yok", path)
 	}
 	memory := MemoryPathFor(path, rel)
-	if g, ok := GlobalContext(); ok && strings.EqualFold(g.MemoryPath, memory) {
+	if g, ok := GlobalContext(); ok && samePath(g.MemoryPath, memory) {
+		// Aynı hafıza iki farklı yazımla gösterilebilir (symlink vs gerçek
+		// dizin); manifestin çözdüğü yolu koru ki tarama kökü doğru olsun.
+		g.MemoryPath = memory
 		return g, nil
 	}
 	return Context{ManifestPath: path, Data: data, MemoryPath: memory,
@@ -239,6 +241,39 @@ func MemoryPathFor(manifestPath, rel string) string {
 		return abs
 	}
 	return memory
+}
+
+// samePath reports whether two paths point at the same file/directory.
+//
+// Why not EqualFold: on Linux "Mem" and "mem" are two DIFFERENT directories,
+// while a symlink and its target are the SAME directory spelled two ways. The
+// filesystem already knows the answer, so ask it (os.SameFile) whenever both
+// paths exist; only fall back to cleaned absolute paths when they don't — and
+// only Windows may fold case there, because its filesystem is case-insensitive.
+func samePath(a, b string) bool {
+	return samePathFold(a, b, runtime.GOOS == "windows")
+}
+
+// samePathFold is samePath with the platform rule passed in, so the Windows
+// branch can be tested on any OS.
+func samePathFold(a, b string, fold bool) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(fa, fb)
+	}
+	ca, cb := cleanAbs(a), cleanAbs(b)
+	if fold {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func cleanAbs(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return filepath.Clean(p)
 }
 
 // Truthy reports whether an entry would be truthy in Python: a missing key, an

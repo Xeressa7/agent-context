@@ -94,3 +94,104 @@ func TestTurkishEkranGoruntusuQuery(t *testing.T) {
 		t.Errorf("görüntüsünü kökü bulmalı: ok=%v score=%+v", ok, s)
 	}
 }
+
+func TestTurkishSuffixChainMustCoverWholeTail(t *testing.T) {
+	for _, tail := range []string{"den", "lerden", "larinin", "lerinden", "lardan"} {
+		if !startsWithSuffix(tail) {
+			t.Errorf("gecerli ek zinciri %q reddedilmemeli", tail)
+		}
+	}
+	for _, tail := range []string{"deneme", "lerdeneme", "denx", "eme"} {
+		if startsWithSuffix(tail) {
+			t.Errorf("gecersiz kuyruk %q kabul edilmemeli", tail)
+		}
+	}
+
+	legal := Note{RelPath: "facts/a.md", Title: "Klavyeden", Body: "x"}
+	if s, ok := scoreQuery("klavyemin", legal); !ok || s.Value <= 0 {
+		t.Errorf("klavyeden koku eslesmeli: ok=%v score=%+v", ok, s)
+	}
+	bad := Note{RelPath: "facts/b.md", Title: "Klavyedeneme", Body: "x"}
+	if s, ok := scoreQuery("klavyemin", bad); ok {
+		t.Errorf("klavyedeneme kuyrugu ek zinciri sayilmamali: %+v", s)
+	}
+}
+
+func TestTurkishKiSuffixChain(t *testing.T) {
+	for _, tail := range []string{"ki", "deki", "daki", "teki", "taki", "lerdeki"} {
+		if !startsWithSuffix(tail) {
+			t.Errorf("gecerli ek zinciri %q reddedilmemeli", tail)
+		}
+	}
+	if !containsStemWord("klavyedeki", "klavye") {
+		t.Error("klavyedeki -> klavye koku eslesmeli")
+	}
+	if !containsStemWord("evdeki", "ev") {
+		t.Error("evdeki -> ev koku eslesmeli")
+	}
+	if !containsStemWord("masadaki", "masa") {
+		t.Error("masadaki -> masa koku eslesmeli")
+	}
+	terms := wordTerms("klavyedeki")
+	found := false
+	for _, term := range terms {
+		if term == "klavye" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("wordTerms(klavyedeki) = %v, klavye koku uretilmeli", terms)
+	}
+	note := Note{RelPath: "facts/a.md", Title: "Klavyedeki", Body: "x"}
+	if s, ok := scoreQuery("klavyemin", note); !ok || s.Value <= 0 {
+		t.Errorf("klavyemin -> klavyedeki notu eslesmeli: ok=%v score=%+v", ok, s)
+	}
+}
+
+func TestTurkishSecondCycleAfterKi(t *testing.T) {
+	for _, tail := range []string{"dakiler", "dekiler", "dakilerden", "lerdekiler", "ndakiler", "ndekiler"} {
+		if !startsWithSuffix(tail) {
+			t.Errorf("ki sonrasi ikinci cekim gecerli olmali: %q", tail)
+		}
+	}
+	for _, tail := range []string{"denlar", "lerler", "dakilerler", "kilerler"} {
+		if startsWithSuffix(tail) {
+			t.Errorf("gecersiz ikinci cekim reddedilmeli: %q", tail)
+		}
+	}
+	if !containsStemWord("masadakiler", "masa") {
+		t.Error("masadakiler -> masa koku eslesmeli (daki+ler)")
+	}
+	if !containsStemWord("evdekiler", "ev") {
+		t.Error("evdekiler -> ev koku eslesmeli")
+	}
+	if !containsStemWord("klavyedeki", "klavye") {
+		t.Error("klavyedeki -> klavye koku eslesmeli")
+	}
+	if !containsStemWord("klavyelerden", "klavye") {
+		t.Error("klavyelerden -> klavye koku eslesmeli")
+	}
+	if containsStemWord("klavyedenlar", "klavye") {
+		t.Error("klavyedenlar kabul edilmemeli")
+	}
+}
+
+func TestTurkishSuffixOrderConstraint(t *testing.T) {
+	if !startsWithSuffix("lerden") {
+		t.Error("lerden gecerli bir ek zinciri olmali")
+	}
+	if startsWithSuffix("denlar") {
+		t.Error("denlar (çoğul sonda) reddedilmeli")
+	}
+	if startsWithSuffix("lerler") {
+		t.Error("lerler (cift cogul) reddedilmeli")
+	}
+	good := Note{RelPath: "facts/a.md", Title: "Klavyelerden", Body: "x"}
+	if s, ok := scoreQuery("klavyemin", good); !ok || s.Value <= 0 {
+		t.Errorf("klavyelerden koku eslesmeli: ok=%v score=%+v", ok, s)
+	}
+	bad := Note{RelPath: "facts/b.md", Title: "Klavyedenlar", Body: "x"}
+	if s, ok := scoreQuery("klavyemin", bad); ok {
+		t.Errorf("klavyedenlar kabul edilmemeli: %+v", s)
+	}
+}

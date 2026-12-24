@@ -180,7 +180,7 @@ func Layers(start string) []Context {
 	if primary.Layer != LayerProject || globalOff(primary.Data.Str("global_layer")) {
 		return out
 	}
-	if g, ok := GlobalContext(); ok && !strings.EqualFold(g.MemoryPath, primary.MemoryPath) {
+	if g, ok := GlobalContext(); ok && !samePath(g.MemoryPath, primary.MemoryPath) {
 		out = append(out, g)
 	}
 	return out

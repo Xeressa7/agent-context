@@ -34,11 +34,20 @@ var legacyLifecycle = map[string]struct {
 // The two parsers produce two shapes: the manifest reader yields a real list,
 // the frontmatter reader yields "a, b" as one string. Splitting on commas reads
 // both correctly — without it "server, worker" is taken as ONE tag and scope
-// matching fails silently.
+// matching fails silently. Commas inside quoted items do not split, and a
+// quote at item start is unwrapped (manifest scalars with an apostrophe such
+// as `don't` keep their apostrophe literally).
 func SplitList(value string) []string {
 	var out []string
-	for _, part := range strings.Split(value, ",") {
-		if p := strings.TrimSpace(part); p != "" {
+	for _, part := range splitListItems(value) {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if inner, ok := unquoteFrontMatterValue(p); ok {
+			p = inner
+		}
+		if p != "" {
 			out = append(out, p)
 		}
 	}

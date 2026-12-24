@@ -18,6 +18,7 @@ var turkishSuffixes = []string{
 	"imiz", "umuz", "iniz", "unuz",
 	"sinin", "sunun", "sini", "sunu", "si", "su", "imin", "umun",
 	"ndeki", "ndaki", "nden", "ndan", "nde", "nda",
+	"deki", "daki", "teki", "taki", "ki",
 	"nin", "nun", "min", "mun",
 	"den", "dan", "ten", "tan",
 	"de", "da", "te", "ta",
@@ -187,9 +188,79 @@ func containsStemWord(text, stem string) bool {
 	return false
 }
 
+// startsWithSuffix reports whether the whole tail decomposes into a short
+// chain of known suffixes. A prefix-only check would accept "deneme" merely
+// because it starts with "den".
+const maxSuffixChain = 5
+
 func startsWithSuffix(tail string) bool {
+	return suffixChainComplete(tail, 0, 0, false, false)
+}
+
+func isKiSuffix(suf string) bool {
+	switch suf {
+	case "ki", "deki", "daki", "teki", "taki", "ndaki", "ndeki":
+		return true
+	}
+	return false
+}
+
+// suffixRank orders suffix classes: plural first, then possessive, case,
+// relativizer ki, copula and the rest. Within a cycle a chain must move
+// strictly forward, so `lerden` is legal while `denlar` and `lerler` are
+// rejected.
+func suffixRank(suf string) int {
+	switch {
+	case isKiSuffix(suf):
+		return 4
+	case strings.HasPrefix(suf, "lar"), strings.HasPrefix(suf, "ler"):
+		return 1
+	case strings.HasPrefix(suf, "imiz"), strings.HasPrefix(suf, "umuz"),
+		strings.HasPrefix(suf, "iniz"), strings.HasPrefix(suf, "unuz"),
+		strings.HasPrefix(suf, "imin"), strings.HasPrefix(suf, "umun"),
+		strings.HasPrefix(suf, "sinin"), strings.HasPrefix(suf, "sunun"),
+		strings.HasPrefix(suf, "sini"), strings.HasPrefix(suf, "sunu"),
+		suf == "si", suf == "su", suf == "nin", suf == "nun",
+		suf == "min", suf == "mun":
+		return 2
+	case strings.HasPrefix(suf, "nd"),
+		suf == "den", suf == "dan", suf == "ten", suf == "tan",
+		suf == "de", suf == "da", suf == "te", suf == "ta",
+		suf == "ne", suf == "na", suf == "ye", suf == "ya",
+		suf == "nu", suf == "ni":
+		return 3
+	case suf == "dir", suf == "dur", suf == "tir", suf == "tur":
+		return 5
+	default:
+		return 6
+	}
+}
+
+// suffixChainComplete walks the tail in at most two inflection cycles of
+// plural -> possessive -> case. After a ki relativizer (`ki`, `daki`, `deki`,
+// `taki`, `teki`, `ndaki`, `ndeki`) one more full cycle may start, which is
+// what makes `masa+daki+ler` (`masadakiler`) legal; a second reset is never
+// allowed, so `lerler`, `denlar` and `dakilerler` stay rejected.
+func suffixChainComplete(tail string, depth, prevRank int, prevWasKi, resetUsed bool) bool {
+	if tail == "" {
+		return depth > 0
+	}
+	if depth >= maxSuffixChain {
+		return false
+	}
 	for _, suf := range turkishSuffixes {
-		if strings.HasPrefix(tail, suf) {
+		if !strings.HasPrefix(tail, suf) {
+			continue
+		}
+		rank := suffixRank(suf)
+		usedReset := resetUsed
+		if rank <= prevRank {
+			if !prevWasKi || resetUsed || rank > 3 {
+				continue
+			}
+			usedReset = true
+		}
+		if suffixChainComplete(tail[len(suf):], depth+1, rank, isKiSuffix(suf), usedReset) {
 			return true
 		}
 	}

@@ -23,7 +23,7 @@ var undecomposable = map[rune]string{
 	'đ': "dj", 'Đ': "DJ", // hr/sr/bs
 	'ð': "d", 'Ð': "D",
 	'þ': "th", 'Þ': "TH", // is
-	'ß': "ss",
+	'ß': "ss", 'ẞ': "SS", // de: small and capital eszett
 	'æ': "ae", 'Æ': "AE",
 	'œ': "oe", 'Œ': "OE",
 }

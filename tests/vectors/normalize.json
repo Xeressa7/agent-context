@@ -17,6 +17,7 @@
      "why": "pl: L-stroke NFKD ile AYRISMAZ, ayrismayan-harf tablosu gerektirir"},
     {"input": "ØSTERGAARD", "expect": "ostergaard", "why": "da/no: O-stroke, ayni sinif"},
     {"input": "STRAßE", "expect": "strasse", "why": "de: eszett iki harfe acilir"},
+    {"input": "STRAẞE", "expect": "strasse", "why": "de: buyuk eszett (U+1E9E) SS'e acilir; kucuk ß ile AYNI anahtara dusmeli"},
     {"input": "STRASSE", "expect": "strasse", "why": "ustteki ile AYNI anahtara dusmeli"},
     {"input": "ĐAKOVO", "expect": "djakovo", "why": "hr/sr: D-stroke"},
     {"input": "already lower", "expect": "already lower", "why": "degisiklik yok"},

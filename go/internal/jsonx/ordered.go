@@ -77,6 +77,35 @@ func (o *Object) Array(key string) []any {
 	return list
 }
 
+// ObjectStrict is Object for callers that must never clobber a value of
+// another type: an existing non-object under key is an error, not something to
+// replace. Use it on files that belong to the user (settings.json).
+func (o *Object) ObjectStrict(key string) (*Object, error) {
+	if v, ok := o.values[key]; ok {
+		if nested, ok := v.(*Object); ok {
+			return nested, nil
+		}
+		return nil, fmt.Errorf("%s: beklenmeyen JSON tipi (%T)", key, v)
+	}
+	nested := NewObject()
+	o.Set(key, nested)
+	return nested, nil
+}
+
+// ArrayStrict is Array for callers that must never clobber a non-array value.
+// The caller owns the returned slice and must store it back after appending.
+func (o *Object) ArrayStrict(key string) ([]any, error) {
+	if v, ok := o.values[key]; ok {
+		if list, ok := v.([]any); ok {
+			return list, nil
+		}
+		return nil, fmt.Errorf("%s: beklenmeyen JSON tipi (%T)", key, v)
+	}
+	list := []any{}
+	o.Set(key, list)
+	return list, nil
+}
+
 // Parse reads JSON, preserving object key order throughout.
 func Parse(data []byte) (*Object, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -93,7 +122,12 @@ func Parse(data []byte) (*Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := dec.Token(); err != io.EOF && err != nil {
+	// Kök nesneden sonra yalnızca boşluk/EOF olabilir; `{} {}` gibi artık
+	// token'lar hata sayılır (eskiden Decoder ikinci değeri sessizce yutuyordu).
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("kök nesneden sonra artık veri var")
+		}
 		return nil, err
 	}
 	return obj, nil
