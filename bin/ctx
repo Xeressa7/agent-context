@@ -1,31 +1,26 @@
 #!/bin/sh
 # ctx — agent context aracı (POSIX/Git Bash sarmalayıcısı)
 #
-# Tek giriş noktası: çağıran taraf hangi implementasyonun koştuğunu BİLMEZ.
-# Kancalar, pre-commit ve settings.json hep bu dosyayı çağırır; Go geçişi
-# bittiğinde ya da bir makinede binary derlenmemişken hiçbiri değişmez.
+# Tek giriş noktası: çağıran taraf hangi binary'nin koştuğunu BİLMEZ.
+# Kancalar, pre-commit ve settings.json hep bu dosyayı çağırır.
 #
-# Sıra: derlenmiş binary → Python. Binary varsa o kazanır (hızlı, bağımsız).
+# Kuşak seçimi platforma bağlıdır: Windows kabuklarında (Git Bash/MSYS/Cygwin)
+# önce ctx.exe, sonra ctx.bin aranır; POSIX'te YALNIZ ctx.bin aranır
+# (Windows binary'si POSIX'te çalıştırılamaz).
 DIR=$(dirname "$0")
+SISTEM=$(uname -s 2>/dev/null || echo unknown)
 
-for aday in "$DIR/ctx.exe" "$DIR/ctx.bin"; do
-  if [ -x "$aday" ]; then
-    exec "$aday" "$@"
-  fi
-done
+case "$SISTEM" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    if [ -x "$DIR/ctx.exe" ]; then
+      exec "$DIR/ctx.exe" "$@"
+    fi
+    ;;
+esac
 
-CTX_PY="$DIR/ctx.py"
-if [ -f "$CTX_PY" ]; then
-  if command -v python >/dev/null 2>&1; then
-    exec python "$CTX_PY" "$@"
-  elif command -v python3 >/dev/null 2>&1; then
-    exec python3 "$CTX_PY" "$@"
-  elif command -v py >/dev/null 2>&1; then
-    exec py -3 "$CTX_PY" "$@"
-  fi
-  echo "HATA: Python bulunamadi ve derlenmis ctx yok." >&2
-  exit 127
+if [ -x "$DIR/ctx.bin" ]; then
+  exec "$DIR/ctx.bin" "$@"
 fi
 
-echo "HATA: ctx bulunamadi ($DIR icinde ne binary ne ctx.py var)." >&2
+echo "HATA: derlenmis ctx.bin yok. Derle: go build -o bin/ctx.bin ./go/cmd/ctx" >&2
 exit 127
