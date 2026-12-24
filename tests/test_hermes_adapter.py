@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -60,6 +61,10 @@ import sys
 import time
 
 log_path = os.environ.get("FAKE_CTX_LOG", "")
+mode = os.environ.get("FAKE_CTX_MODE", "ok")
+if mode == "ignore_stdin":
+    time.sleep(float(os.environ.get("FAKE_CTX_SLEEP", "5")))
+    sys.exit(0)
 raw = ""
 try:
     if not sys.stdin.isatty():
@@ -85,6 +90,29 @@ if mode == "wrong_event":
         "hookEventName": "OtherEvent",
         "additionalContext": "WRONG",
     }}}}))
+    sys.exit(0)
+if mode == "huge":
+    sys.stdout.write("X" * int(os.environ.get("FAKE_CTX_HUGE", "200500")))
+    sys.exit(0)
+if mode == "flood":
+    pidfile = os.environ.get("FAKE_CTX_PIDFILE", "")
+    if pidfile:
+        with open(pidfile, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    sys.stdout.write("X" * 65536)
+    sys.stdout.flush()
+    while True:
+        sys.stdout.write("X" * 65536)
+        sys.stdout.flush()
+if mode == "orphan":
+    import subprocess
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdin=subprocess.DEVNULL,
+        stdout=sys.stdout,
+        stderr=subprocess.DEVNULL,
+    )
+    child.wait()
     sys.exit(0)
 
 event = "PostToolUse" if "recall" in sys.argv[1:] else "SessionStart"
@@ -218,13 +246,85 @@ class IndexHookTests(AdapterCase):
         self.assertIsNone(cb(session_id="s1", is_first_turn=True))
         self.assertEqual(len(self.calls()), 1)
 
-        # Not first turn: silent.
-        self.assertIsNone(cb(session_id="s2", is_first_turn=False))
+        # Not first turn on an already-delivered session: silent.
+        self.assertIsNone(cb(session_id="s1", is_first_turn=False))
         self.assertEqual(len(self.calls()), 1)
 
         # New session: one fresh injection.
         self.assertEqual(cb(session_id="s3", is_first_turn=True), {"context": "HARITA\nsatir"})
         self.assertEqual(len(self.calls()), 2)
+
+    def test_failed_first_turn_retries_on_later_non_first_turn(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_MODE"] = "fail"
+        ctx = self.make_plugin()
+        cb = ctx.hooks["pre_llm_call"][0]
+        self.assertIsNone(cb(session_id="s1", is_first_turn=True))
+        self.assertEqual(len(self.calls()), 1)
+        os.environ["FAKE_CTX_MODE"] = "ok"
+        self.assertEqual(
+            cb(session_id="s1", is_first_turn=False), {"context": "BAĞLAM"}
+        )
+        self.assertEqual(len(self.calls()), 2)
+        # Once delivered, later non-first turns stay silent.
+        self.assertIsNone(cb(session_id="s1", is_first_turn=False))
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_pending_reservation_is_not_evicted_by_completed_cache_overflow(self):
+        self.install_default_ctx()
+        envelope = json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "HARITA",
+                }
+            }
+        )
+        ctx = self.make_plugin()
+        cb = ctx.hooks["pre_llm_call"][0]
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        d_calls = {"n": 0}
+
+        def fake_run_ctx(*args, **kwargs):
+            del kwargs
+            payload = args[2] if len(args) > 2 else {}
+            session = payload.get("session_id")
+            calls.append(session)
+            if session == "d":
+                d_calls["n"] += 1
+                if d_calls["n"] == 1:
+                    started.set()
+                    release.wait(2.0)
+            return envelope
+
+        results = {}
+        with mock.patch.object(self.mod, "MAX_SEEN_SESSIONS", 1), mock.patch.object(
+            self.mod, "_run_ctx", side_effect=fake_run_ctx
+        ):
+            self.assertEqual(
+                cb(session_id="a", is_first_turn=True), {"context": "HARITA"}
+            )
+            thread = threading.Thread(
+                target=lambda: results.setdefault(
+                    "d", cb(session_id="d", is_first_turn=True)
+                )
+            )
+            thread.start()
+            self.assertTrue(started.wait(2.0))
+            # Cache overflow while d is in flight must not evict d's claim.
+            self.assertEqual(
+                cb(session_id="b", is_first_turn=True), {"context": "HARITA"}
+            )
+            self.assertIsNone(cb(session_id="d", is_first_turn=False))
+            release.set()
+            thread.join(2.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results.get("d"), {"context": "HARITA"})
+            self.assertIsNone(cb(session_id="d", is_first_turn=True))
+        self.assertEqual(d_calls["n"], 1)
+        self.assertEqual(calls.count("d"), 1)
 
     def test_index_output_is_clipped_to_budget(self):
         self.install_default_ctx()
@@ -256,6 +356,88 @@ class IndexHookTests(AdapterCase):
         self.assertIsNone(out)
         self.assertEqual(self.calls(), [])
 
+    def test_transient_errors_do_not_mark_session_and_retry_succeeds(self):
+        # ctx fails on first turn: same session can retry once ctx recovers.
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_MODE"] = "fail"
+        ctx = self.make_plugin()
+        cb = ctx.hooks["pre_llm_call"][0]
+        self.assertIsNone(cb(session_id="s1", is_first_turn=True))
+        self.assertEqual(len(self.calls()), 1)
+        os.environ["FAKE_CTX_MODE"] = "ok"
+        self.assertEqual(
+            cb(session_id="s1", is_first_turn=True), {"context": "BAĞLAM"}
+        )
+        self.assertEqual(len(self.calls()), 2)
+        # Once the map was delivered, the session stays marked.
+        self.assertIsNone(cb(session_id="s1", is_first_turn=True))
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_missing_cwd_and_missing_bin_do_not_mark_session(self):
+        # Missing cwd first, then cwd becomes available.
+        self.install_default_ctx()
+        ctx = self.make_plugin(cwd="")
+        cb = ctx.hooks["pre_llm_call"][0]
+        self.assertIsNone(cb(session_id="s-cwd", is_first_turn=True))
+        self.assertEqual(self.calls(), [])
+        ctx.cwd = str(self.project)
+        self.assertEqual(
+            cb(session_id="s-cwd", is_first_turn=True), {"context": "BAĞLAM"}
+        )
+        self.assertEqual(len(self.calls()), 1)
+
+        # Missing binary first, then ctx is installed.
+        home2 = self.tmp / "home2"
+        home2.mkdir()
+        self.clear_calls()
+        with mock.patch.dict(os.environ, {"HOME": str(home2)}):
+            ctx2 = self.make_plugin()
+            cb2 = ctx2.hooks["pre_llm_call"][0]
+            self.assertIsNone(cb2(session_id="s-bin", is_first_turn=True))
+            self.assertEqual(self.calls(), [])
+            write_fake_ctx(home2 / ".local" / "bin" / "ctx")
+            self.assertEqual(
+                cb2(session_id="s-bin", is_first_turn=True), {"context": "BAĞLAM"}
+            )
+            self.assertEqual(len(self.calls()), 1)
+
+    def test_concurrent_first_turn_injects_once_per_session(self):
+        self.install_default_ctx()
+        started = threading.Event()
+        release = threading.Event()
+        envelope = json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "HARITA",
+                }
+            }
+        )
+
+        def fake_run_ctx(*args, **kwargs):
+            del args, kwargs
+            started.set()
+            release.wait(2.0)
+            return envelope
+
+        ctx = self.make_plugin()
+        cb = ctx.hooks["pre_llm_call"][0]
+        results = {}
+        with mock.patch.object(self.mod, "_run_ctx", side_effect=fake_run_ctx):
+            thread = threading.Thread(
+                target=lambda: results.setdefault(
+                    "first", cb(session_id="s1", is_first_turn=True)
+                )
+            )
+            thread.start()
+            self.assertTrue(started.wait(2.0))
+            self.assertIsNone(cb(session_id="s1", is_first_turn=True))
+            release.set()
+            thread.join(2.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results.get("first"), {"context": "HARITA"})
+            self.assertIsNone(cb(session_id="s1", is_first_turn=True))
+
     def test_relative_config_ctx_bin_is_ignored(self):
         path_bin = self.tmp / "bin"
         write_fake_ctx(path_bin / "ctx")
@@ -286,6 +468,195 @@ class IndexHookTests(AdapterCase):
         elapsed = time.monotonic() - started
         self.assertIsNone(out)
         self.assertLess(elapsed, 3.0)
+
+    def test_subdir_cwd_uses_git_repo_root_for_path_boundary(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "NOT: other.py"
+        (self.project / ".git").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        ctx = self.make_plugin(cwd=str(sub))
+        cb = ctx.hooks["transform_tool_result"][0]
+        expected = str(self.project / "other.py")
+        for raw in (expected, "../other.py"):
+            with self.subTest(path=raw):
+                self.clear_calls()
+                out = cb(
+                    tool_name="read_file",
+                    args={"path": raw},
+                    result="R",
+                    session_id="s1",
+                )
+                self.assertIsNotNone(out)
+                calls = self.calls()
+                self.assertEqual(len(calls), 1)
+                payload = json.loads(calls[0]["stdin"])
+                self.assertEqual(payload["tool_input"]["file_path"], expected)
+                self.assertEqual(
+                    calls[0]["argv"], ["hook", "recall", "--repo", str(sub)]
+                )
+        self.clear_calls()
+        outside = self.tmp / "outside-root.py"
+        for raw in (str(outside), "../../outside-root.py"):
+            with self.subTest(path=raw):
+                out = cb(
+                    tool_name="read_file",
+                    args={"path": raw},
+                    result="R",
+                    session_id="s1",
+                )
+                self.assertIsNone(out)
+                self.assertEqual(self.calls(), [])
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX path rules")
+    def test_posix_rejects_windows_drive_backslash_and_unc_paths(self):
+        for raw in (
+            "C:\\project\\a.py",
+            "C:/project/a.py",
+            "src\\a.py",
+            "\\\\server\\share\\secret.py",
+        ):
+            with self.subTest(path=raw):
+                self.assertIsNone(
+                    self.mod._repo_local_path(raw, str(self.project))
+                )
+
+    def test_nested_manifest_index_uses_session_cwd_as_repo(self):
+        self.install_default_ctx()
+        (self.project / ".git").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        (sub / "context.yaml").write_text("name: nested\n", encoding="utf-8")
+        ctx = self.make_plugin(cwd=str(sub))
+        out = ctx.hooks["pre_llm_call"][0](session_id="s1", is_first_turn=True)
+        self.assertEqual(out, {"context": "BAĞLAM"})
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["hook", "index", "--repo", str(sub)])
+        self.assertEqual(json.loads(calls[0]["stdin"])["cwd"], str(sub))
+
+    def test_nested_manifest_recall_uses_session_cwd_as_repo(self):
+        self.install_default_ctx()
+        (self.project / ".git").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        (sub / "context.yaml").write_text("name: nested\n", encoding="utf-8")
+        (sub / "a.py").write_text("x = 1\n", encoding="utf-8")
+        ctx = self.make_plugin(cwd=str(sub))
+        out = ctx.hooks["transform_tool_result"][0](
+            tool_name="read_file",
+            args={"path": "a.py"},
+            result="R",
+            session_id="s1",
+        )
+        self.assertIsNotNone(out)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["hook", "recall", "--repo", str(sub)])
+        payload = json.loads(calls[0]["stdin"])
+        self.assertEqual(payload["tool_input"]["file_path"], str(sub / "a.py"))
+
+    def test_evicted_completed_session_is_not_reinjected_on_non_first_turn(self):
+        self.install_default_ctx()
+        envelope = json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "HARITA",
+                }
+            }
+        )
+        ctx = self.make_plugin()
+        cb = ctx.hooks["pre_llm_call"][0]
+        calls = []
+
+        def fake_run_ctx(*args, **kwargs):
+            del kwargs
+            payload = args[2] if len(args) > 2 else {}
+            calls.append(payload.get("session_id"))
+            return envelope
+
+        with mock.patch.object(self.mod, "_run_ctx", side_effect=fake_run_ctx):
+            self.assertEqual(
+                cb(session_id="s-old", is_first_turn=True), {"context": "HARITA"}
+            )
+            for i in range(self.mod.MAX_SEEN_SESSIONS):
+                self.assertEqual(
+                    cb(session_id=f"s-new-{i}", is_first_turn=True),
+                    {"context": "HARITA"},
+                )
+            before = len(calls)
+            # The old session was evicted from the completed cache; a later
+            # non-first turn must not re-inject the map.
+            self.assertIsNone(cb(session_id="s-old", is_first_turn=False))
+            self.assertEqual(len(calls), before)
+            self.assertNotIn("s-old", calls[before:])
+
+    def test_retry_set_is_bounded_and_old_failures_are_not_retried_later(self):
+        self.install_default_ctx()
+        ctx = self.make_plugin()
+        cb = ctx.hooks["pre_llm_call"][0]
+        calls = []
+
+        def fake_run_ctx(*args, **kwargs):
+            del kwargs
+            payload = args[2] if len(args) > 2 else {}
+            calls.append(payload.get("session_id"))
+            return None
+
+        with mock.patch.object(self.mod, "_run_ctx", side_effect=fake_run_ctx):
+            self.assertIsNone(cb(session_id="s-fail-old", is_first_turn=True))
+            for i in range(self.mod.MAX_RETRY_SESSIONS):
+                self.assertIsNone(
+                    cb(session_id=f"s-fail-{i}", is_first_turn=True)
+                )
+            before = len(calls)
+            self.assertIsNone(cb(session_id="s-fail-old", is_first_turn=False))
+            self.assertEqual(len(calls), before)
+
+    @unittest.skipUnless(sys.platform == "win32", "windows path rules")
+    def test_windows_accepts_relative_backslash_and_slash_paths(self):
+        repo = str(self.project)
+        expected = os.path.normpath(str(self.project / "src" / "a.py"))
+        for raw in ("src\\a.py", "src/a.py", ".\\src\\a.py"):
+            with self.subTest(path=raw):
+                self.assertEqual(
+                    self.mod._repo_local_path(raw, repo), expected
+                )
+        self.assertIsNone(self.mod._repo_local_path("..\\outside.py", repo))
+
+    def test_windows_branch_normalizes_backslash_relative_paths(self):
+        # Exercise the Windows branch on any host (POSIX uses posixpath, but
+        # the separator handling and boundary logic are the same).
+        repo = str(self.project)
+        expected = os.path.normpath(str(self.project / "src" / "a.py"))
+        with mock.patch.object(self.mod, "_is_windows", return_value=True):
+            self.assertEqual(
+                self.mod._repo_local_path("src\\a.py", repo), expected
+            )
+            self.assertEqual(
+                self.mod._repo_local_path("src/a.py", repo), expected
+            )
+            self.assertIsNone(
+                self.mod._repo_local_path("..\\outside.py", repo)
+            )
+
+    @unittest.skipUnless(sys.platform == "win32", "windows path rules")
+    def test_windows_accepts_repo_local_drive_absolute_and_rejects_escapes(self):
+        repo = str(self.project)
+        inside = str(self.project / "src" / "a.py")
+        self.assertEqual(
+            self.mod._repo_local_path(inside, repo), os.path.normpath(inside)
+        )
+        self.assertIsNone(
+            self.mod._repo_local_path(str(self.tmp / "outside.py"), repo)
+        )
+        self.assertIsNone(
+            self.mod._repo_local_path("\\\\server\\share\\secret.py", repo)
+        )
+        drive = os.path.splitdrive(repo)[0]
+        other = "Z:" if drive.upper() != "Z:" else "Y:"
+        self.assertIsNone(self.mod._repo_local_path(other + "\\secret.py", repo))
 
 
 class RecallHookTests(AdapterCase):
@@ -360,6 +731,53 @@ class RecallHookTests(AdapterCase):
                 self.assertIsNone(out)
         os.environ["FAKE_CTX_MODE"] = "ok"
 
+    def test_direct_path_accepts_repo_local_absolute_and_relative(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "NOT: a.py"
+        expected = str(self.project / "src" / "a.py")
+        for raw in (expected, "src/a.py", "./src/a.py"):
+            with self.subTest(path=raw):
+                self.clear_calls()
+                ctx = self.make_plugin()
+                out = ctx.hooks["transform_tool_result"][0](
+                    tool_name="read_file",
+                    args={"path": raw},
+                    result="R",
+                    session_id="s1",
+                )
+                self.assertIsNotNone(out)
+                calls = self.calls()
+                self.assertEqual(len(calls), 1)
+                payload = json.loads(calls[0]["stdin"])
+                self.assertEqual(payload["tool_input"]["file_path"], expected)
+
+    def test_direct_path_rejects_outside_absolute_parent_and_symlink(self):
+        self.install_default_ctx()
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.project / "link-out").symlink_to(outside, target_is_directory=True)
+        bad_paths = [
+            str(outside / "secret.py"),
+            "/etc/passwd",
+            "../outside.py",
+            "src/../../outside.py",
+            "link-out/secret.py",
+            str(self.project / "link-out" / "secret.py"),
+            "~/secret.py",
+        ]
+        for raw in bad_paths:
+            with self.subTest(path=raw):
+                self.clear_calls()
+                ctx = self.make_plugin()
+                out = ctx.hooks["transform_tool_result"][0](
+                    tool_name="read_file",
+                    args={"path": raw},
+                    result="R",
+                    session_id="s1",
+                )
+                self.assertIsNone(out)
+                self.assertEqual(self.calls(), [])
+
     def test_recall_output_is_clipped_to_budget(self):
         self.install_default_ctx()
         os.environ["FAKE_CTX_TEXT"] = "B" * 20000
@@ -408,6 +826,25 @@ class JsonResultRecallTests(AdapterCase):
         self.assertEqual(len(calls), 1)
         self.assertNotIn("SECRET_CONTENT", calls[0]["stdin"])
         self.assertNotIn("line1", calls[0]["stdin"])
+
+    def test_dict_result_gets_agent_context_and_returns_json_string(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "NOT: billing.md"
+        original = {
+            "ok": True,
+            "content": "line1\nline2",
+            "title": "Fatura çözümü",
+            "meta": {"path": "src/a.py", "lines": 2, "truncated": False},
+            "items": [1, 2, 3],
+        }
+        out = self.recall(dict(original))
+        self.assertIsInstance(out, str)
+        self.assertIn("Fatura çözümü", out)
+        data = json.loads(out)
+        self.assertEqual(set(data), set(original) | {"agent_context"})
+        self.assertEqual(data["agent_context"], "NOT: billing.md")
+        for key, value in original.items():
+            self.assertEqual(data[key], value)
 
     def test_json_object_result_is_left_unchanged_on_recall_failure(self):
         self.install_default_ctx()
@@ -649,6 +1086,115 @@ class PatchRecallTests(AdapterCase):
         recall = out[len("R\n\n"):]
         self.assertLessEqual(len(recall), self.mod.MAX_RECALL_CHARS)
         self.assertTrue(recall.startswith("B"))
+
+
+class BoundedOutputTests(AdapterCase):
+    def test_oversized_output_kills_child_without_waiting_for_timeout(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        pidfile = self.tmp / "flood.pid"
+        os.environ["FAKE_CTX_MODE"] = "flood"
+        os.environ["FAKE_CTX_PIDFILE"] = str(pidfile)
+        started = time.monotonic()
+        out = self.mod._run_ctx(
+            str(ctx_bin), ["hook", "index"], {"session_id": "s1"}, 5.0
+        )
+        elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(pidfile.exists())
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            if time.monotonic() > deadline:
+                self.fail(f"ctx child {pid} still alive after oversized output")
+            time.sleep(0.01)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX process-group timeout test")
+    def test_timeout_with_grandchild_holding_stdout_returns_promptly(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        os.environ["FAKE_CTX_MODE"] = "orphan"
+        timeout = 0.2
+        started = time.monotonic()
+        out = self.mod._run_ctx(
+            str(ctx_bin), ["hook", "index"], {"session_id": "s1"}, timeout
+        )
+        elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, timeout + 1.0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows process-tree timeout test")
+    def test_timeout_with_grandchild_holding_stdout_on_windows(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        os.environ["FAKE_CTX_MODE"] = "orphan"
+        timeout = 0.2
+        started = time.monotonic()
+        out = self.mod._run_ctx(
+            str(ctx_bin), ["hook", "index"], {"session_id": "s1"}, timeout
+        )
+        elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, timeout + 1.5)
+
+    def test_large_stdin_to_child_that_never_reads_times_out_without_hanging(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        os.environ["FAKE_CTX_MODE"] = "ignore_stdin"
+        os.environ["FAKE_CTX_SLEEP"] = "5"
+        timeout = 0.3
+        payload = {"blob": "A" * (1024 * 1024)}
+        started = time.monotonic()
+        out = self.mod._run_ctx(
+            str(ctx_bin), ["hook", "index"], payload, timeout
+        )
+        elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, timeout + 1.0)
+
+    def test_kill_process_tree_windows_calls_taskkill_tree(self):
+        class FakeProc:
+            pid = 4242
+
+            def __init__(self):
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+        proc = FakeProc()
+        with mock.patch.object(self.mod.os, "name", "nt"), mock.patch.object(
+            self.mod.subprocess, "run"
+        ) as run:
+            self.mod._kill_process_tree(proc)
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(
+            args[0], ["taskkill", "/F", "/T", "/PID", "4242"]
+        )
+        self.assertEqual(kwargs.get("stdout"), self.mod.subprocess.DEVNULL)
+        self.assertEqual(kwargs.get("stderr"), self.mod.subprocess.DEVNULL)
+        self.assertTrue(proc.killed)
+
+    def test_kill_process_tree_windows_swallows_taskkill_errors(self):
+        class FakeProc:
+            pid = 4243
+
+            def __init__(self):
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+        proc = FakeProc()
+        with mock.patch.object(self.mod.os, "name", "nt"), mock.patch.object(
+            self.mod.subprocess, "run", side_effect=OSError("no taskkill")
+        ):
+            self.mod._kill_process_tree(proc)
+        self.assertTrue(proc.killed)
 
 
 class CtxBinResolutionTests(AdapterCase):

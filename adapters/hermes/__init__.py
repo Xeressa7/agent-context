@@ -21,9 +21,12 @@ tool results never leave the process. Every failure path is silent.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -42,6 +45,7 @@ MAX_INDEX_CHARS = 9000
 MAX_RECALL_CHARS = 4000
 MAX_OUTPUT_BYTES = 200_000
 MAX_SEEN_SESSIONS = 512
+MAX_RETRY_SESSIONS = 512
 
 # Deliberately short: hooks sit on the turn/tool path. Flush is opt-in and
 # may run `hermes sessions export` inside ctx, so it gets a longer budget.
@@ -129,14 +133,154 @@ def _session_cwd(plugin_ctx: Any) -> str:
         return ""
 
 
-def _absolute_file_path(raw_path: str, cwd: str) -> str:
+def _is_windows() -> bool:
+    return os.name == "nt" or sys.platform == "win32"
+
+
+def _repo_root(cwd: str) -> str:
+    """Walk up from the session cwd to the enclosing .git root, else cwd."""
     try:
-        path = os.path.expanduser(raw_path.strip())
-        if not os.path.isabs(path):
-            path = os.path.join(cwd, path)
-        return os.path.normpath(path)
+        current = os.path.abspath(cwd)
+        while True:
+            git_marker = os.path.join(current, ".git")
+            if os.path.isdir(git_marker) or os.path.isfile(git_marker):
+                return current
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
     except Exception:
-        return ""
+        pass
+    return cwd
+
+
+def _contained_abs_path(raw: str, repo: str) -> Optional[str]:
+    """Accept an absolute path only when it resolves inside repo."""
+    try:
+        candidate = os.path.normpath(raw)
+        repo_abs = os.path.abspath(repo)
+        if os.path.commonpath([repo_abs, candidate]) != repo_abs:
+            return None
+        repo_real = os.path.realpath(repo_abs)
+        cand_real = os.path.realpath(candidate)
+        if os.path.commonpath([repo_real, cand_real]) != repo_real:
+            return None
+        if cand_real == repo_real:
+            return None
+        return candidate
+    except Exception:
+        return None
+
+
+def _repo_local_path(
+    raw_path: str, repo: str, cwd: Optional[str] = None
+) -> Optional[str]:
+    """Normalize a tool path to an absolute repo-local path, or None when unsafe.
+
+    Relative paths resolve against the session cwd and must stay inside the
+    repository root (``repo``); absolute paths are accepted only when they
+    resolve inside repo. POSIX rejects backslash/drive-prefixed paths; Windows
+    accepts repo-local drive-absolute paths and rejects UNC/other-drive paths.
+    """
+    try:
+        if not isinstance(raw_path, str):
+            return None
+        raw = raw_path.strip()
+        if not raw or len(raw) > MAX_PATH_CHARS:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            return None
+        base = cwd if isinstance(cwd, str) and cwd else repo
+        if _is_windows():
+            if raw.startswith("~"):
+                return None
+            if raw.startswith("\\\\") or raw.startswith("//"):
+                return None
+            if raw.startswith(("/", "\\")):
+                return None
+            if re.match(r"^[A-Za-z]:", raw) and not re.match(r"^[A-Za-z]:[\\/]", raw):
+                return None
+            raw = ntpath.normpath(raw)
+            if os.path.isabs(raw) or ntpath.isabs(raw):
+                if any(part == ".." for part in re.split(r"[\\/]+", raw)):
+                    return None
+                return _contained_abs_path(raw, repo)
+            return _safe_repo_path(raw, base, repo)
+        if "\\" in raw or raw.startswith("~") or re.match(r"^[A-Za-z]:", raw):
+            return None
+        if not os.path.isabs(raw):
+            return _safe_repo_path(raw, base, repo)
+        if any(part == ".." for part in raw.split("/")):
+            return None
+        return _contained_abs_path(raw, repo)
+    except Exception:
+        return None
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill the child and anything it spawned that keeps our pipes open."""
+    try:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _reap_process(
+    proc: subprocess.Popen,
+    reader: Optional[threading.Thread],
+    writer: Optional[threading.Thread],
+) -> None:
+    """Kill if still running, close pipes and briefly join daemon I/O threads."""
+    try:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+    except Exception:
+        pass
+    for thread in (reader, writer):
+        if thread is not None and thread is not threading.current_thread():
+            try:
+                thread.join(0.25)
+            except Exception:
+                pass
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            if writer is None or not writer.is_alive():
+                proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        if proc.stdout is not None and not proc.stdout.closed:
+            if reader is None or not reader.is_alive():
+                proc.stdout.close()
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.wait(timeout=0.5)
+    except Exception:
+        pass
 
 
 def _run_ctx(
@@ -145,27 +289,91 @@ def _run_ctx(
     payload: dict[str, Any],
     timeout: float,
 ) -> Optional[str]:
-    """Run ctx directly (no shell). Any failure, timeout or nonzero exit is None."""
+    """Run ctx directly (no shell). Any failure, timeout or nonzero exit is None.
+
+    The child gets its own process group so a timeout kills descendants that
+    inherited stdout; reading is bounded by the same deadline via a daemon
+    reader thread so an inherited pipe can never block the hook.
+    """
+    proc: Optional[subprocess.Popen] = None
+    reader: Optional[threading.Thread] = None
+    writer: Optional[threading.Thread] = None
     try:
+        if timeout <= 0:
+            return None
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        completed = subprocess.run(
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if flags:
+                popen_kwargs["creationflags"] = flags
+        else:
+            popen_kwargs["start_new_session"] = True
+        deadline = time.monotonic() + timeout
+        proc = subprocess.Popen(
             [bin_path, *args],
-            input=data,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
             shell=False,
             close_fds=True,
+            **popen_kwargs,
         )
-        if completed.returncode != 0:
+        chunks: list[bytes] = []
+
+        def _read_stdout() -> None:
+            try:
+                if proc is not None and proc.stdout is not None:
+                    chunks.append(proc.stdout.read(MAX_OUTPUT_BYTES + 1))
+            except Exception:
+                pass
+
+        def _write_stdin() -> None:
+            try:
+                if proc is not None and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(data)
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    if proc is not None and proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+
+        reader = threading.Thread(target=_read_stdout, daemon=True)
+        writer = threading.Thread(target=_write_stdin, daemon=True)
+        reader.start()
+        writer.start()
+        reader.join(max(0.0, deadline - time.monotonic()))
+        if reader.is_alive():
+            _kill_process_tree(proc)
+            _reap_process(proc, reader, writer)
             return None
-        out = completed.stdout or b""
+        out = chunks[0] if chunks else b""
         if not out or len(out) > MAX_OUTPUT_BYTES:
+            _kill_process_tree(proc)
+            _reap_process(proc, reader, writer)
+            return None
+        try:
+            returncode = proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+        except Exception:
+            _kill_process_tree(proc)
+            _reap_process(proc, reader, writer)
+            return None
+        if returncode != 0:
             return None
         return out.decode("utf-8")
     except Exception:
+        if proc is not None:
+            _kill_process_tree(proc)
+            _reap_process(proc, reader, writer)
         return None
+    finally:
+        if proc is not None:
+            _reap_process(proc, reader, writer)
 
 
 def _envelope_context(stdout: Optional[str], expected_event: str) -> Optional[str]:
@@ -197,8 +405,8 @@ def _clip(text: str, limit: int, marker: str) -> str:
     return text[: limit - len(marker)] + marker
 
 
-def _safe_repo_path(raw: str, repo: str) -> Optional[str]:
-    """Return a normalized repo-local file path, or None when unsafe."""
+def _safe_repo_path(raw: str, base: str, root: Optional[str] = None) -> Optional[str]:
+    """Resolve a relative path against base, bounded by the repo root."""
     try:
         if not isinstance(raw, str):
             return None
@@ -207,33 +415,41 @@ def _safe_repo_path(raw: str, repo: str) -> Optional[str]:
             return None
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
             return None
-        if "\\" in raw:
+        if _is_windows():
+            if raw.startswith(("/", "\\")) or raw.startswith("~"):
+                return None
+            if re.match(r"^[A-Za-z]:", raw):
+                return None
+            parts = [p for p in raw.replace("\\", "/").split("/") if p not in ("", ".")]
+        else:
+            if "\\" in raw:
+                return None
+            if raw.startswith("/") or raw.startswith("~"):
+                return None
+            if os.path.isabs(raw):
+                return None
+            if re.match(r"^[A-Za-z]:", raw):
+                return None
+            parts = [p for p in raw.split("/") if p not in ("", ".")]
+        if not parts:
             return None
-        if raw.startswith("/") or raw.startswith("~"):
+        root_abs = os.path.abspath(root if root is not None else base)
+        base_abs = os.path.abspath(base)
+        candidate = os.path.normpath(os.path.join(base_abs, *parts))
+        if os.path.commonpath([root_abs, candidate]) != root_abs:
             return None
-        if os.path.isabs(raw):
-            return None
-        if re.match(r"^[A-Za-z]:", raw):
-            return None
-        parts = [p for p in raw.split("/") if p not in ("", ".")]
-        if not parts or any(p == ".." for p in parts):
-            return None
-        repo_abs = os.path.abspath(repo)
-        candidate = os.path.normpath(os.path.join(repo_abs, *parts))
-        if os.path.commonpath([repo_abs, candidate]) != repo_abs:
-            return None
-        repo_real = os.path.realpath(repo_abs)
+        root_real = os.path.realpath(root_abs)
         cand_real = os.path.realpath(candidate)
-        if os.path.commonpath([repo_real, cand_real]) != repo_real:
+        if os.path.commonpath([root_real, cand_real]) != root_real:
             return None
-        if cand_real == repo_real:
+        if cand_real == root_real:
             return None
         return candidate
     except Exception:
         return None
 
 
-def _extract_patch_paths(patch: str, repo: str) -> list[str]:
+def _extract_patch_paths(patch: str, repo: str, cwd: Optional[str] = None) -> list[str]:
     """Real V4A patch headers inside a Begin/End block, deduped and bounded."""
     paths: list[str] = []
     seen: set[str] = set()
@@ -250,7 +466,7 @@ def _extract_patch_paths(patch: str, repo: str) -> list[str]:
         match = PATCH_HEADER.match(line)
         if not match:
             continue
-        safe = _safe_repo_path(match.group(2), repo)
+        safe = _repo_local_path(match.group(2), repo, cwd)
         if not safe or safe in seen:
             continue
         seen.add(safe)
@@ -260,16 +476,18 @@ def _extract_patch_paths(patch: str, repo: str) -> list[str]:
     return paths
 
 
-def _tool_file_paths(tool_name: str, args: dict[str, Any], repo: str) -> list[str]:
+def _tool_file_paths(
+    tool_name: str, args: dict[str, Any], repo: str, cwd: Optional[str] = None
+) -> list[str]:
     """File paths to recall for: V4A patch headers or a direct path argument."""
     if tool_name == "patch":
         patch = args.get("patch")
         if isinstance(patch, str) and patch.strip():
-            return _extract_patch_paths(patch, repo)
+            return _extract_patch_paths(patch, repo, cwd)
     raw_path = args.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return []
-    file_path = _absolute_file_path(raw_path, repo)
+    file_path = _repo_local_path(raw_path, repo, cwd)
     return [file_path] if file_path else []
 
 
@@ -298,20 +516,46 @@ def _classify_result(result: Any) -> tuple[Optional[str], Any]:
 
 
 def register(ctx) -> None:
-    seen_sessions: "OrderedDict[str, bool]" = OrderedDict()
+    injected: "OrderedDict[str, bool]" = OrderedDict()
+    retry: "OrderedDict[str, bool]" = OrderedDict()
+    pending_sessions: set[str] = set()
     seen_lock = threading.Lock()
 
-    def _mark_session(session: str) -> bool:
-        """True when this session has not been seen yet (and record it)."""
+    def _claim_session(session: str, is_first_turn: bool) -> bool:
+        """Reserve a session for injection when eligible.
+
+        Injected sessions are bounded; advanced sessions are retried only when
+        they are in the bounded retry set, so an evicted old session is never
+        re-injected on a later non-first turn. Pending reservations live outside
+        both bounded caches and are never evicted by cache pressure.
+        """
         if not session:
-            return True
+            return bool(is_first_turn)
         with seen_lock:
-            if session in seen_sessions:
+            if session in injected or session in pending_sessions:
                 return False
-            seen_sessions[session] = True
-            while len(seen_sessions) > MAX_SEEN_SESSIONS:
-                seen_sessions.popitem(last=False)
+            if not is_first_turn and session not in retry:
+                return False
+            pending_sessions.add(session)
             return True
+
+    def _finish_session(session: str, succeeded: bool) -> None:
+        """Mark a claimed session delivered, or eligible for retry on failure."""
+        if not session:
+            return
+        with seen_lock:
+            pending_sessions.discard(session)
+            if succeeded:
+                retry.pop(session, None)
+                injected[session] = True
+                injected.move_to_end(session)
+                while len(injected) > MAX_SEEN_SESSIONS:
+                    injected.popitem(last=False)
+            else:
+                retry[session] = True
+                retry.move_to_end(session)
+                while len(retry) > MAX_RETRY_SESSIONS:
+                    retry.popitem(last=False)
 
     def _on_pre_llm_call(
         session_id: str = "",
@@ -319,33 +563,36 @@ def register(ctx) -> None:
         **_: Any,
     ) -> Optional[dict[str, str]]:
         try:
-            if not is_first_turn:
-                return None
             session = session_id if isinstance(session_id, str) else ""
-            if not _mark_session(session):
+            if not _claim_session(session, bool(is_first_turn)):
                 return None
-            cwd = _session_cwd(ctx)
-            if not cwd:
-                return None
-            bin_path = _resolve_ctx_bin(ctx)
-            if not bin_path:
-                return None
-            payload = {
-                "session_id": session,
-                "cwd": cwd,
-                "source": "startup",
-            }
-            stdout = _run_ctx(
-                bin_path,
-                ["hook", "index", "--repo", cwd],
-                payload,
-                COMMAND_TIMEOUT,
-            )
-            text = _envelope_context(stdout, INDEX_EVENT)
-            if not text:
-                return None
-            text = _clip(text, MAX_INDEX_CHARS, "\n[... ctx haritasi kirpildi]")
-            return {"context": text}
+            succeeded = False
+            try:
+                cwd = _session_cwd(ctx)
+                if not cwd:
+                    return None
+                bin_path = _resolve_ctx_bin(ctx)
+                if not bin_path:
+                    return None
+                payload = {
+                    "session_id": session,
+                    "cwd": cwd,
+                    "source": "startup",
+                }
+                stdout = _run_ctx(
+                    bin_path,
+                    ["hook", "index", "--repo", cwd],
+                    payload,
+                    COMMAND_TIMEOUT,
+                )
+                text = _envelope_context(stdout, INDEX_EVENT)
+                if not text:
+                    return None
+                text = _clip(text, MAX_INDEX_CHARS, "\n[... ctx haritasi kirpildi]")
+                succeeded = True
+                return {"context": text}
+            finally:
+                _finish_session(session, succeeded)
         except Exception:
             return None
 
@@ -368,10 +615,11 @@ def register(ctx) -> None:
             cwd = _session_cwd(ctx)
             if not cwd:
                 return None
+            repo = _repo_root(cwd)
             bin_path = _resolve_ctx_bin(ctx)
             if not bin_path:
                 return None
-            paths = _tool_file_paths(tool_name, args, cwd)
+            paths = _tool_file_paths(tool_name, args, repo, cwd)
             if not paths:
                 return None
             session = session_id if isinstance(session_id, str) else ""
@@ -411,9 +659,7 @@ def register(ctx) -> None:
             if mode == "text":
                 return result + "\n\n" + recall
             parsed["agent_context"] = recall
-            if mode == "json":
-                return json.dumps(parsed, ensure_ascii=False)
-            return parsed
+            return json.dumps(parsed, ensure_ascii=False)
         except Exception:
             return None
 

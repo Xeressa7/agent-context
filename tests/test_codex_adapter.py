@@ -42,6 +42,10 @@ import sys
 import time
 
 log_path = os.environ.get("FAKE_CTX_LOG", "")
+mode = os.environ.get("FAKE_CTX_MODE", "ok")
+if mode == "ignore_stdin":
+    time.sleep(float(os.environ.get("FAKE_CTX_SLEEP", "5")))
+    sys.exit(0)
 raw = ""
 try:
     if not sys.stdin.isatty():
@@ -70,6 +74,26 @@ if mode == "wrong_event":
         "hookEventName": "OtherEvent",
         "additionalContext": "WRONG",
     }}}}))
+    sys.exit(0)
+if mode == "flood":
+    pidfile = os.environ.get("FAKE_CTX_PIDFILE", "")
+    if pidfile:
+        with open(pidfile, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    sys.stdout.write("X" * 65536)
+    sys.stdout.flush()
+    while True:
+        sys.stdout.write("X" * 65536)
+        sys.stdout.flush()
+if mode == "orphan":
+    import subprocess
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdin=subprocess.DEVNULL,
+        stdout=sys.stdout,
+        stderr=subprocess.DEVNULL,
+    )
+    child.wait()
     sys.exit(0)
 
 event = "PostToolUse" if "recall" in sys.argv[1:] else "SessionStart"
@@ -358,6 +382,21 @@ class SessionStartTests(AdapterCase):
         self.assertLessEqual(len(inner["additionalContext"]), self.mod.MAX_INDEX_CHARS)
         self.assertTrue(inner["additionalContext"].startswith("A"))
 
+    def test_nested_manifest_index_uses_session_cwd_as_repo(self):
+        self.install_default_ctx()
+        (self.project / ".git").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        (sub / "context.yaml").write_text("name: nested\n", encoding="utf-8")
+        proc = self.run_bridge(self.session_payload(cwd=str(sub)))
+        inner = self.json_output(proc)
+        self.assertEqual(inner["hookEventName"], "SessionStart")
+        self.assertEqual(inner["additionalContext"], "BAĞLAM")
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["hook", "index", "--repo", str(sub)])
+        self.assertEqual(json.loads(calls[0]["stdin"])["cwd"], str(sub))
+
     def test_timeout_is_short_and_total_recall_budget_is_enforced(self):
         self.install_default_ctx()
         slow_env = dict(self.env, FAKE_CTX_MODE="sleep", FAKE_CTX_SLEEP="5")
@@ -382,6 +421,122 @@ class SessionStartTests(AdapterCase):
         self.assertLess(elapsed, 1.5)
         # Calls stop once the shared total budget is spent.
         self.assertLessEqual(len(self.calls()), 2)
+
+
+class BoundedOutputTests(AdapterCase):
+    def test_oversized_output_kills_child_without_waiting_for_timeout(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        pidfile = self.tmp / "flood.pid"
+        env = dict(self.env, FAKE_CTX_MODE="flood", FAKE_CTX_PIDFILE=str(pidfile))
+        with mock.patch.dict(os.environ, env, clear=False):
+            started = time.monotonic()
+            out = self.mod._run_ctx(
+                str(ctx_bin), ["hook", "index"], {"session_id": "s1"}, 5.0
+            )
+            elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(pidfile.exists())
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            if time.monotonic() > deadline:
+                self.fail(f"ctx child {pid} still alive after oversized output")
+            time.sleep(0.01)
+
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX process-group timeout test")
+    def test_timeout_with_grandchild_holding_stdout_returns_promptly(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        env = dict(self.env, FAKE_CTX_MODE="orphan")
+        timeout = 0.2
+        with mock.patch.dict(os.environ, env, clear=False):
+            started = time.monotonic()
+            out = self.mod._run_ctx(
+                str(ctx_bin), ["hook", "index"], {"session_id": "s1"}, timeout
+            )
+            elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, timeout + 1.0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows process-tree timeout test")
+    def test_timeout_with_grandchild_holding_stdout_on_windows(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        env = dict(self.env, FAKE_CTX_MODE="orphan")
+        timeout = 0.2
+        with mock.patch.dict(os.environ, env, clear=False):
+            started = time.monotonic()
+            out = self.mod._run_ctx(
+                str(ctx_bin), ["hook", "index"], {"session_id": "s1"}, timeout
+            )
+            elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, timeout + 1.5)
+
+    def test_large_stdin_to_child_that_never_reads_times_out_without_hanging(self):
+        ctx_bin = write_fake_ctx(self.home / ".local" / "bin" / "ctx")
+        env = dict(
+            self.env,
+            FAKE_CTX_MODE="ignore_stdin",
+            FAKE_CTX_SLEEP="5",
+        )
+        timeout = 0.3
+        payload = {"blob": "A" * (1024 * 1024)}
+        with mock.patch.dict(os.environ, env, clear=False):
+            started = time.monotonic()
+            out = self.mod._run_ctx(
+                str(ctx_bin), ["hook", "index"], payload, timeout
+            )
+            elapsed = time.monotonic() - started
+        self.assertIsNone(out)
+        self.assertLess(elapsed, timeout + 1.0)
+
+    def test_kill_process_tree_windows_calls_taskkill_tree(self):
+        class FakeProc:
+            pid = 4242
+
+            def __init__(self):
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+        proc = FakeProc()
+        with mock.patch.object(self.mod.os, "name", "nt"), mock.patch.object(
+            self.mod.subprocess, "run"
+        ) as run:
+            self.mod._kill_process_tree(proc)
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(
+            args[0], ["taskkill", "/F", "/T", "/PID", "4242"]
+        )
+        self.assertEqual(kwargs.get("stdout"), self.mod.subprocess.DEVNULL)
+        self.assertEqual(kwargs.get("stderr"), self.mod.subprocess.DEVNULL)
+        self.assertTrue(proc.killed)
+
+    def test_kill_process_tree_windows_swallows_taskkill_errors(self):
+        class FakeProc:
+            pid = 4243
+
+            def __init__(self):
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+        proc = FakeProc()
+        with mock.patch.object(self.mod.os, "name", "nt"), mock.patch.object(
+            self.mod.subprocess, "run", side_effect=OSError("no taskkill")
+        ):
+            self.mod._kill_process_tree(proc)
+        self.assertTrue(proc.killed)
 
 
 class PostToolUseRecallTests(AdapterCase):
@@ -507,6 +662,141 @@ class PostToolUseRecallTests(AdapterCase):
             [json.loads(c["stdin"])["tool_input"]["file_path"] for c in calls],
             [str(self.project / "src" / "ok.py"), str(self.project / "src" / "link-in.py")],
         )
+
+    def test_repo_local_absolute_path_accepted_and_unsafe_paths_rejected(self):
+        self.install_default_ctx()
+        outside = self.tmp / "outside-abs"
+        outside.mkdir()
+        (self.project / "link-out").symlink_to(outside, target_is_directory=True)
+        inside_abs = str(self.project / "src" / "abs.py")
+        paths = [
+            inside_abs,
+            str(outside / "secret.py"),
+            "/etc/passwd",
+            "../outside.py",
+            "src/../../outside.py",
+            "link-out/secret.py",
+            str(self.project / "link-out" / "secret.py"),
+            "~/secret.py",
+        ]
+        proc = self.run_bridge(self.post_payload(patch_command(paths)))
+        inner = self.json_output(proc)
+        self.assertIn("NOT: abs.py", inner["additionalContext"])
+        calls = self.calls()
+        self.assertEqual(
+            [json.loads(c["stdin"])["tool_input"]["file_path"] for c in calls],
+            [inside_abs],
+        )
+        self.assertNotIn("secret.py", inner["additionalContext"])
+        self.assertNotIn("passwd", inner["additionalContext"])
+
+    def test_subdir_cwd_uses_git_repo_root_for_path_boundary(self):
+        self.install_default_ctx()
+        (self.project / ".git").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        expected = str(self.project / "other.py")
+        for raw in (expected, "../other.py"):
+            with self.subTest(path=raw):
+                self.clear_calls()
+                proc = self.run_bridge(
+                    self.post_payload(
+                        patch_command([raw]), cwd=str(sub)
+                    )
+                )
+                inner = self.json_output(proc)
+                self.assertIn("NOT: other.py", inner["additionalContext"])
+                calls = self.calls()
+                self.assertEqual(len(calls), 1)
+                payload = json.loads(calls[0]["stdin"])
+                self.assertEqual(payload["tool_input"]["file_path"], expected)
+                self.assertEqual(
+                    calls[0]["argv"], ["hook", "recall", "--repo", str(sub)]
+                )
+        self.clear_calls()
+        outside = self.tmp / "outside-root.py"
+        for raw in (str(outside), "../../outside-root.py"):
+            with self.subTest(path=raw):
+                proc = self.run_bridge(
+                    self.post_payload(patch_command([raw]), cwd=str(sub))
+                )
+                self.assert_silent_ok(proc)
+                self.assertEqual(self.calls(), [])
+
+    def test_nested_manifest_recall_uses_session_cwd_as_repo(self):
+        self.install_default_ctx()
+        (self.project / ".git").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        (sub / "context.yaml").write_text("name: nested\n", encoding="utf-8")
+        (sub / "a.py").write_text("x = 1\n", encoding="utf-8")
+        proc = self.run_bridge(
+            self.post_payload(patch_command(["a.py"]), cwd=str(sub))
+        )
+        inner = self.json_output(proc)
+        self.assertIn("NOT: a.py", inner["additionalContext"])
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["hook", "recall", "--repo", str(sub)])
+        payload = json.loads(calls[0]["stdin"])
+        self.assertEqual(payload["tool_input"]["file_path"], str(sub / "a.py"))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX path rules")
+    def test_posix_rejects_windows_drive_backslash_and_unc_paths(self):
+        for raw in (
+            "C:\\project\\a.py",
+            "C:/project/a.py",
+            "src\\a.py",
+            "\\\\server\\share\\secret.py",
+        ):
+            with self.subTest(path=raw):
+                self.assertIsNone(
+                    self.mod._repo_local_path(raw, str(self.project))
+                )
+
+    @unittest.skipUnless(sys.platform == "win32", "windows path rules")
+    def test_windows_accepts_relative_backslash_and_slash_paths(self):
+        repo = str(self.project)
+        expected = os.path.normpath(str(self.project / "src" / "a.py"))
+        for raw in ("src\\a.py", "src/a.py", ".\\src\\a.py"):
+            with self.subTest(path=raw):
+                self.assertEqual(
+                    self.mod._repo_local_path(raw, repo), expected
+                )
+        self.assertIsNone(self.mod._repo_local_path("..\\outside.py", repo))
+
+    def test_windows_branch_normalizes_backslash_relative_paths(self):
+        # Exercise the Windows branch on any host (POSIX uses posixpath, but
+        # the separator handling and boundary logic are the same).
+        repo = str(self.project)
+        expected = os.path.normpath(str(self.project / "src" / "a.py"))
+        with mock.patch.object(self.mod, "_is_windows", return_value=True):
+            self.assertEqual(
+                self.mod._repo_local_path("src\\a.py", repo), expected
+            )
+            self.assertEqual(
+                self.mod._repo_local_path("src/a.py", repo), expected
+            )
+            self.assertIsNone(
+                self.mod._repo_local_path("..\\outside.py", repo)
+            )
+
+    @unittest.skipUnless(sys.platform == "win32", "windows path rules")
+    def test_windows_accepts_repo_local_drive_absolute_and_rejects_escapes(self):
+        repo = str(self.project)
+        inside = str(self.project / "src" / "a.py")
+        self.assertEqual(
+            self.mod._repo_local_path(inside, repo), os.path.normpath(inside)
+        )
+        self.assertIsNone(
+            self.mod._repo_local_path(str(self.tmp / "outside.py"), repo)
+        )
+        self.assertIsNone(
+            self.mod._repo_local_path("\\\\server\\share\\secret.py", repo)
+        )
+        drive = os.path.splitdrive(repo)[0]
+        other = "Z:" if drive.upper() != "Z:" else "Y:"
+        self.assertIsNone(self.mod._repo_local_path(other + "\\secret.py", repo))
 
     def test_all_unsafe_paths_are_silent(self):
         self.install_default_ctx()
