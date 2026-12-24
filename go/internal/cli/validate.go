@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Xeressa7/agent-context/go/internal/core"
 	"github.com/Xeressa7/agent-context/go/internal/store"
@@ -39,7 +40,7 @@ var (
 	// recommended shape ("wants ADMIN_SECRET, the value lives outside") is
 	// legitimate and must not trip the gate.
 	secretPattern = regexp.MustCompile(
-		`(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b\s*[:=]\s*['"]?([A-Za-z0-9+/=_.-]{16,})`)
+		`(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)['"]?\s*[:=]\s*['"]?([A-Za-z0-9+/=_.-]{16,})`)
 )
 
 func taskArchived(fm map[string]string) bool {
@@ -264,6 +265,13 @@ func Validate(env Env, opts ValidateOptions) int {
 		memory = ctx.MemoryPath
 	}
 
+	profiles, unknown := activePIIProfiles(store.MemoryConfig(memory).List("pii_profiles"))
+	if len(unknown) > 0 {
+		env.printf("HATA: bilinmeyen pii_profiles: %s (gecerli: %s)\n",
+			strings.Join(unknown, ", "), strings.Join(profileNames(), ", "))
+		return 2
+	}
+
 	findings, err := Check(memory, opts.Full)
 	if err != nil {
 		env.errorf("HATA: hafiza okunamadi: %s\n", err)
@@ -305,7 +313,6 @@ func Validate(env Env, opts ValidateOptions) int {
 	// clean bill for a PII class that was never even looked at — which is
 	// exactly what being silently wrong looks like.
 	if opts.Full {
-		profiles := store.MemoryConfig(memory).List("pii_profiles")
 		if len(profiles) > 0 {
 			env.printf("  PII kapsami: evrensel + profil(%s)\n", strings.Join(profiles, ", "))
 		} else {
@@ -332,7 +339,8 @@ var checkNow = time.Now
 
 func Check(memory string, full bool) ([]Finding, error) {
 	config := store.MemoryConfig(memory)
-	patterns := piiPatterns(config.List("pii_profiles"))
+	configuredProfiles := config.List("pii_profiles")
+	patterns := piiPatterns(configuredProfiles)
 	reviewDays := config.Int("review_days", defaultReviewDays)
 
 	notes, err := store.LoadNotes(memory)
@@ -347,7 +355,13 @@ func Check(memory string, full bool) ([]Finding, error) {
 	titles := map[string]string{}
 	today := checkNow()
 
-	findings := taskStateFindings(memory)
+	var findings []Finding
+	if _, unknown := activePIIProfiles(configuredProfiles); len(unknown) > 0 {
+		findings = append(findings, Finding{Level: "hata", Path: store.MemoryConfigName,
+			Msg: "bilinmeyen pii_profiles: " + strings.Join(unknown, ", ") +
+				" (gecerli: " + strings.Join(profileNames(), ", ") + ")"})
+	}
+	findings = append(findings, taskStateFindings(memory)...)
 	findings = append(findings, currentTourFindings(memory)...)
 	for _, n := range notes {
 		path := n.Rel
@@ -464,14 +478,15 @@ func Check(memory string, full bool) ([]Finding, error) {
 func stateFileSweep(memory string, patterns []piiPattern) []Finding {
 	var files []string
 	_ = filepath.WalkDir(filepath.Join(memory, "tasks"), func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".md") {
+		if err == nil && !d.IsDir() && strings.EqualFold(filepath.Ext(p), ".md") {
 			files = append(files, p)
 		}
 		return nil
 	})
 	if entries, err := os.ReadDir(filepath.Join(memory, "sessions")); err == nil {
 		for _, e := range entries {
-			if !e.IsDir() && (strings.HasSuffix(e.Name(), ".md") || strings.HasSuffix(e.Name(), ".jsonl")) {
+			ext := filepath.Ext(e.Name())
+			if !e.IsDir() && (strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".jsonl")) {
 				files = append(files, filepath.Join(memory, "sessions", e.Name()))
 			}
 		}
@@ -530,11 +545,20 @@ func (p piiPattern) match(text string) bool {
 		// checked here. Retrying from start+1 rather than end reproduces the
 		// backtracking engine: a rejected hit must not hide a valid one that
 		// begins inside it.
-		edgesOK := true
 		if p.digitEdges {
-			edgesOK = !endsInDigit(text[:start]) && !startsWithDigit(text[end:])
+			if endsInDigit(text[:start]) {
+				// Bu adaydan baslayan her rakam kosusu da soldan rakama
+				// komsudur: kosunun tamamini ve ardindaki rakam olmayan
+				// karakteri atlayarak karesel taramayi onle.
+				offset = afterDigitRun(text, start)
+				continue
+			}
+			if startsWithDigit(text[end:]) {
+				offset = start + 1
+				continue
+			}
 		}
-		if edgesOK && (p.verify == nil || p.verify(hit)) {
+		if p.verify == nil || p.verify(hit) {
 			return true
 		}
 		offset = start + 1
@@ -576,10 +600,30 @@ var piiProfiles = map[string][]piiPattern{
 	},
 }
 
+func activePIIProfiles(configured []string) (active, unknown []string) {
+	seen := map[string]bool{}
+	for _, raw := range configured {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if _, ok := piiProfiles[name]; !ok {
+			unknown = append(unknown, strings.TrimSpace(raw))
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			active = append(active, name)
+		}
+	}
+	return active, unknown
+}
+
 func piiPatterns(profiles []string) []piiPattern {
 	out := append([]piiPattern{}, universalPII...)
-	for _, name := range profiles {
-		out = append(out, piiProfiles[strings.ToLower(strings.TrimSpace(name))]...)
+	active, _ := activePIIProfiles(profiles)
+	for _, name := range active {
+		out = append(out, piiProfiles[name]...)
 	}
 	return out
 }
@@ -596,25 +640,35 @@ func profileNames() []string {
 // ---------------------------------------------------------------- helpers
 
 func endsInDigit(s string) bool {
-	for _, r := range reverseRunes(s, 1) {
-		return unicode.IsDigit(r)
+	if s == "" {
+		return false
 	}
-	return false
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsDigit(r)
 }
 
 func startsWithDigit(s string) bool {
-	for _, r := range s {
-		return unicode.IsDigit(r)
+	if s == "" {
+		return false
 	}
-	return false
+	r, _ := utf8.DecodeRuneInString(s)
+	return unicode.IsDigit(r)
 }
 
-func reverseRunes(s string, n int) []rune {
-	runes := []rune(s)
-	if len(runes) < n {
-		return nil
+// afterDigitRun skips a contiguous digit run starting at start (or just the
+// rune at start when it is not a digit) plus the first non-digit rune that
+// follows; every candidate inside the run is rejected for the same left-edge
+// reason, so this preserves match() semantics in constant work per run.
+func afterDigitRun(s string, start int) int {
+	pos := start
+	for pos < len(s) {
+		r, size := utf8.DecodeRuneInString(s[pos:])
+		if !unicode.IsDigit(r) {
+			return pos + size
+		}
+		pos += size
 	}
-	return runes[len(runes)-n:]
+	return len(s) + 1
 }
 
 // parseDate reads the leading YYYY-MM-DD of a value, matching the Python

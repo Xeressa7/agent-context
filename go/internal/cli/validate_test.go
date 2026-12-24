@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Doğrulama motoru: `ctx validate`, `ctx doctor` ve pre-commit AYNI Check'i
@@ -281,6 +282,109 @@ func containsMsg(fs []Finding, substr string) bool {
 		}
 	}
 	return false
+}
+
+// JSON anahtari tirnakli oldugunda da atanmis siri yakalanmali; anahtar
+// gectigi ama deger atanmadigi metin yakalanmamali.
+func TestCheckSecretJSONKey(t *testing.T) {
+	mem := validArea(t)
+	writeFile(t, filepath.Join(mem, "facts", "json-poz.md"),
+		validNote("JP", "")+`{"token": "abcdef1234567890XYZ"}`+"\n")
+	writeFile(t, filepath.Join(mem, "facts", "json-neg.md"),
+		validNote("JN", "")+`"token" degeri disarida`+"\n")
+	byPath := findingsByPath(mustCheck(t, mem, true))
+	if !strings.Contains(strings.Join(byPath["facts/json-poz.md"], "\n"), "gizli anahtar") {
+		t.Errorf("JSON tirnakli token yakalanmali: %v", byPath["facts/json-poz.md"])
+	}
+	if strings.Contains(strings.Join(byPath["facts/json-neg.md"], "\n"), "gizli anahtar") {
+		t.Errorf("deger atanmayan anahtar yakalanmamali: %v", byPath["facts/json-neg.md"])
+	}
+}
+
+func TestCheckReportsUnknownPIIProfile(t *testing.T) {
+	mem := validArea(t)
+	writeFile(t, filepath.Join(mem, "ctx.yaml"), "pii_profiles: [typo]\n")
+	writeFile(t, filepath.Join(mem, "facts", "a.md"),
+		validNote("A", "")+"iletisim ornek@example.com\n")
+	fs := mustCheck(t, mem, true)
+	found := false
+	for _, f := range fs {
+		if f.Path == "ctx.yaml" && f.Level == "hata" &&
+			strings.Contains(f.Msg, "bilinmeyen pii_profiles: typo (gecerli: de, tr, us)") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Check bilinmeyen profili ctx.yaml hatasi olarak bildirmeli: %v", fs)
+	}
+	if !containsMsg(fs, "e-posta") {
+		t.Errorf("bilinmeyen profilde de evrensel tarama kosmali: %v", fs)
+	}
+}
+
+func TestValidateRejectsUnknownPIIProfile(t *testing.T) {
+	mem := validArea(t)
+	writeFile(t, filepath.Join(mem, "ctx.yaml"), "pii_profiles: [typo]\n")
+	env, out, _ := testEnv()
+	if code := Validate(env, ValidateOptions{Memory: mem, Full: true}); code != 2 {
+		t.Fatalf("bilinmeyen profil exit 2 olmali, got %d: %s", code, out.String())
+	}
+	want := "HATA: bilinmeyen pii_profiles: typo (gecerli: de, tr, us)"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("beklenen hata satiri yok:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "profil(typo)") {
+		t.Errorf("bilinmeyen profil etkin gibi gorunmemeli:\n%s", out.String())
+	}
+}
+
+func TestValidateListsOnlyActivePIIProfiles(t *testing.T) {
+	mem := validArea(t)
+	writeFile(t, filepath.Join(mem, "ctx.yaml"), "pii_profiles: [TR, tr]\n")
+	env, out, _ := testEnv()
+	if code := Validate(env, ValidateOptions{Memory: mem, Full: true}); code != 0 {
+		t.Fatalf("exit = %d: %s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "profil(tr)") {
+		t.Errorf("etkin profil listelenmeli:\n%s", out.String())
+	}
+}
+
+func TestPIIMatchDigitEdgesPreserved(t *testing.T) {
+	card := universalPII[2]
+	if !card.match("kart 4111 1111 1111 1111 son") {
+		t.Error("bosluklu gecerli kart yakalanmali")
+	}
+	if !card.match("4111111111111111") {
+		t.Error("gecerli kart yakalanmali")
+	}
+	if card.match("14111111111111111") || card.match("41111111111111111") {
+		t.Error("rakama komsu kart reddedilmeli")
+	}
+}
+
+func TestPIIMatchFastOnLongDigitRun(t *testing.T) {
+	digits := strings.Repeat("1", 100_000)
+	start := time.Now()
+	if universalPII[2].match(digits) {
+		t.Fatal("bitisik rakam kosusu kart olmamali")
+	}
+	if !testing.Short() && time.Since(start) > time.Second {
+		t.Fatalf("pii match karesel yavas: %v", time.Since(start))
+	}
+}
+
+func TestCheckFullSweepsUppercaseStateFiles(t *testing.T) {
+	mem := validArea(t)
+	writeFile(t, filepath.Join(mem, "tasks", "A.MD"), "iletisim ornek@example.com\n")
+	writeFile(t, filepath.Join(mem, "sessions", "S.JSONL"), `{"token": "ABCDEF1234567890abcdef"}`+"\n")
+	byPath := findingsByPath(mustCheck(t, mem, true))
+	if !strings.Contains(strings.Join(byPath["tasks/A.MD"], "\n"), "e-posta") {
+		t.Errorf("buyuk harfli uzantili gorev dosyasi taranmali: %v", byPath)
+	}
+	if !strings.Contains(strings.Join(byPath["sessions/S.JSONL"], "\n"), "gizli anahtar") {
+		t.Errorf("buyuk harfli uzantili oturum dosyasi taranmali: %v", byPath)
+	}
 }
 
 func TestValidateReport(t *testing.T) {

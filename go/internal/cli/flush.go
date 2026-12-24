@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -39,6 +41,12 @@ const (
 	flushCharCap      = 12000
 	flushMinTurns     = 2
 	flushRecursionEnv = "CTX_HOOK_ICINDE"
+	// A hook payload is a small JSON envelope; reading more than this would
+	// let a runaway producer block the session close.
+	flushStdinCap = 4 << 20
+	// One JSONL transcript record can be a long tool output; beyond this the
+	// line is drained and counted instead of growing memory without bound.
+	flushLineLimit = 16 << 20
 )
 
 // The name of a text block differs per provider; measured 2026-08-28: Claude
@@ -48,6 +56,48 @@ const (
 var textBlockTypes = map[string]bool{"text": true, "input_text": true, "output_text": true}
 
 type turn struct{ who, text string }
+
+// turnCollector keeps the close path memory-bounded: the signature covers
+// every turn, the digest keeps only the newest flushTurnCap, and the handoff
+// card only needs the first and last real user prompt.
+type turnCollector struct {
+	h      hash.Hash
+	total  int
+	recent []turn
+	first  string
+	last   string
+}
+
+func newTurnCollector(tool, session string) *turnCollector {
+	c := &turnCollector{h: sha256.New()}
+	fmt.Fprintf(c.h, "%d:%s%d:%s", len(tool), tool, len(session), session)
+	return c
+}
+
+func (c *turnCollector) add(t turn) {
+	c.total++
+	fmt.Fprintf(c.h, "%d:%s%d:%s", len(t.who), t.who, len(t.text), t.text)
+	if len(c.recent) < flushTurnCap {
+		c.recent = append(c.recent, t)
+	} else {
+		copy(c.recent, c.recent[1:])
+		c.recent[len(c.recent)-1] = t
+	}
+	if t.who == whoLabel(true) && !syntheticPrompt(t.text) {
+		if c.first == "" {
+			c.first = t.text
+		}
+		c.last = t.text
+	}
+}
+
+func (c *turnCollector) signature() string {
+	return fmt.Sprintf("%x", c.h.Sum(nil))
+}
+
+func (c *turnCollector) prompts() (first, last string) {
+	return oneLine(redactPrompt(c.first), 160), oneLine(redactPrompt(c.last), 160)
+}
 
 // collectText pulls only the PLAIN TEXT out of a message body. Tool calls, tool
 // results and thinking blocks are skipped: they are the trace of execution, not
@@ -79,19 +129,27 @@ func collectText(content any) string {
 	return ""
 }
 
+func claudeTurn(d map[string]any) (turn, bool) {
+	kind, _ := d["type"].(string)
+	if kind != "user" && kind != "assistant" {
+		return turn{}, false
+	}
+	msg, ok := d["message"].(map[string]any)
+	if !ok {
+		return turn{}, false
+	}
+	text := collectText(msg["content"])
+	if text == "" {
+		return turn{}, false
+	}
+	return turn{whoLabel(kind == "user"), text}, true
+}
+
 func turnsClaude(records []map[string]any) []turn {
 	var out []turn
 	for _, d := range records {
-		kind, _ := d["type"].(string)
-		if kind != "user" && kind != "assistant" {
-			continue
-		}
-		msg, ok := d["message"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if text := collectText(msg["content"]); text != "" {
-			out = append(out, turn{whoLabel(kind == "user"), text})
+		if t, ok := claudeTurn(d); ok {
+			out = append(out, t)
 		}
 	}
 	return out
@@ -100,25 +158,33 @@ func turnsClaude(records []map[string]any) []turn {
 // Hermes keeps sessions in SQLite and exports them with `hermes sessions
 // export`; the exported shape is the same OpenAI message form Codex uses, so
 // the Codex reader serves both. No SQLite parser is written.
+func codexTurn(d map[string]any) (turn, bool) {
+	if kind, _ := d["type"].(string); kind != "response_item" {
+		return turn{}, false
+	}
+	payload, ok := d["payload"].(map[string]any)
+	if !ok {
+		return turn{}, false
+	}
+	if kind, _ := payload["type"].(string); kind != "message" {
+		return turn{}, false
+	}
+	role, _ := payload["role"].(string)
+	if role != "user" && role != "assistant" {
+		return turn{}, false
+	}
+	text := collectText(payload["content"])
+	if text == "" {
+		return turn{}, false
+	}
+	return turn{whoLabel(role == "user"), text}, true
+}
+
 func turnsCodex(records []map[string]any) []turn {
 	var out []turn
 	for _, d := range records {
-		if kind, _ := d["type"].(string); kind != "response_item" {
-			continue
-		}
-		payload, ok := d["payload"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if kind, _ := payload["type"].(string); kind != "message" {
-			continue
-		}
-		role, _ := payload["role"].(string)
-		if role != "user" && role != "assistant" {
-			continue
-		}
-		if text := collectText(payload["content"]); text != "" {
-			out = append(out, turn{whoLabel(role == "user"), text})
+		if t, ok := codexTurn(d); ok {
+			out = append(out, t)
 		}
 	}
 	return out
@@ -131,50 +197,98 @@ func whoLabel(isUser bool) string {
 	return "Ajan"
 }
 
-func readJSONL(path string) []map[string]any {
+// readJSONL streams parsed records to fn instead of holding the whole
+// transcript in memory. A line over flushLineLimit is drained (its remainder
+// discarded up to '\n') and counted: it must not silence the lines that follow.
+func readJSONL(path string, fn func(map[string]any)) int {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return 0
 	}
 	defer f.Close()
-	var out []map[string]any
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	br := bufio.NewReaderSize(f, 64*1024)
+	skipped := 0
+	for {
+		var line []byte
+		oversized, eof := false, false
+		for {
+			part, isPrefix, errLine := br.ReadLine()
+			if errLine == io.EOF {
+				eof = true
+			} else if errLine != nil {
+				return skipped
+			}
+			if !oversized {
+				if len(line)+len(part) > flushLineLimit {
+					oversized = true
+					line = nil
+					skipped++
+				} else {
+					line = append(line, part...)
+				}
+			}
+			if !isPrefix {
+				break
+			}
 		}
-		var rec map[string]any
-		if json.Unmarshal([]byte(line), &rec) == nil {
-			out = append(out, rec)
+		if !oversized {
+			if trimmed := strings.TrimSpace(string(line)); trimmed != "" {
+				var rec map[string]any
+				if json.Unmarshal([]byte(trimmed), &rec) == nil {
+					fn(rec)
+				}
+			}
+		}
+		if eof {
+			break
 		}
 	}
-	return out
+	return skipped
 }
 
 // digestBody joins the last turns under the cap, always cutting at a TURN
 // BOUNDARY: slicing mid-character-count makes the conversation lie, because
-// half a sentence says something else.
-func digestBody(turns []turn) (string, int) {
+// half a sentence says something else. clipped reports that not every provided
+// turn is present verbatim (turn cap, char cap or a single clipped turn), which
+// makes legacy dedupe unsafe.
+func digestBody(turns []turn) (string, int, bool) {
 	sel := turns
+	clipped := false
 	if len(sel) > flushTurnCap {
 		sel = sel[len(sel)-flushTurnCap:]
+		clipped = true
 	}
 	var blocks []string
 	total := 0
 	for i := len(sel) - 1; i >= 0; i-- {
-		block := "**" + sel[i].who + ":** " + sel[i].text
-		if total+len([]rune(block)) > flushCharCap && len(blocks) > 0 {
-			break
+		prefix := "**" + sel[i].who + ":** "
+		block := prefix + sel[i].text
+		blockLen := len([]rune(block))
+		if len(blocks) > 0 {
+			blockLen += 2 // blocks are joined with "\n\n"
+		}
+		if total+blockLen > flushCharCap {
+			if len(blocks) > 0 {
+				clipped = true
+				break
+			}
+			// A single turn larger than the cap is clipped (rune-safe) and
+			// marked, instead of letting the whole segment exceed the cap.
+			room := flushCharCap - len([]rune(prefix)) - 1
+			if room < 0 {
+				room = 0
+			}
+			block = prefix + clip(sel[i].text, room) + "…"
+			blockLen = len([]rune(block))
+			clipped = true
 		}
 		blocks = append(blocks, block)
-		total += len([]rune(block))
+		total += blockLen
 	}
 	for i, j := 0, len(blocks)-1; i < j; i, j = i+1, j-1 {
 		blocks[i], blocks[j] = blocks[j], blocks[i]
 	}
-	return strings.Join(blocks, "\n\n"), len(blocks)
+	return strings.Join(blocks, "\n\n"), len(blocks), clipped
 }
 
 // FlushOptions carries what the close hook was told about the session.
@@ -227,7 +341,7 @@ func HookFlush(env Env, opts FlushOptions) int {
 	path, temp := opts.Transcript, ""
 	session, cwd := "", ""
 	if path == "" {
-		if raw, err := io.ReadAll(env.stdin()); err == nil && len(raw) > 0 {
+		if raw, err := io.ReadAll(io.LimitReader(env.stdin(), flushStdinCap)); err == nil && len(raw) > 0 {
 			var payload map[string]any
 			if json.Unmarshal(raw, &payload) == nil {
 				session, _ = payload["session_id"].(string)
@@ -256,37 +370,8 @@ func HookFlush(env Env, opts FlushOptions) int {
 	} else if !filepath.IsAbs(path) && filepath.IsAbs(cwd) {
 		path = filepath.Join(cwd, path)
 	}
-	if st, err := os.Stat(path); err != nil || st.IsDir() {
+	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
 		return 0
-	}
-
-	var turns []turn
-	records := readJSONL(path)
-	switch tool {
-	case "claude":
-		turns = turnsClaude(records)
-	case "codex", "hermes":
-		turns = turnsCodex(records)
-	default:
-		return 0
-	}
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	reason := opts.Reason
-	if reason == "" {
-		reason = "sessionend"
-	}
-	if reason == "precompact" && session != "" {
-		// The context is about to be summarised: notes recall said were "still
-		// in the context" will not be, and the continuity block may be needed
-		// again. Per-session markers start over.
-		resetSessionMarkers(session)
-	}
-
-	if len(turns) < flushMinTurns {
-		return 0 // too short to be worth capturing — correct, not an error
 	}
 	if session == "" {
 		// Manual calls have no ID. Never put the full path in a card.
@@ -302,8 +387,50 @@ func HookFlush(env Env, opts FlushOptions) int {
 		}
 		session = sessionKey(tool + "\x00" + absolute)
 	}
+
+	collector := newTurnCollector(tool, session)
+	var skipped int
+	switch tool {
+	case "claude":
+		skipped = readJSONL(path, func(d map[string]any) {
+			if t, ok := claudeTurn(d); ok {
+				collector.add(t)
+			}
+		})
+	case "codex", "hermes":
+		skipped = readJSONL(path, func(d map[string]any) {
+			if t, ok := codexTurn(d); ok {
+				collector.add(t)
+			}
+		})
+	default:
+		return 0
+	}
+	if skipped > 0 && env.Err != nil {
+		env.errorf("UYARI: %s: %d satir %d MiB satir sinirini asti, atlanip devam edildi.\n",
+			filepath.Base(path), skipped, flushLineLimit>>20)
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	reason := opts.Reason
+	if reason == "" {
+		reason = "sessionend"
+	}
+	if reason == "precompact" {
+		// The context is about to be summarised: notes recall said were "still
+		// in the context" will not be, and the continuity block may be needed
+		// again. Per-session markers start over.
+		resetSessionMarkers(session)
+	}
+
+	if collector.total < flushMinTurns {
+		return 0 // too short to be worth capturing — correct, not an error
+	}
 	if reason == "sessionend" {
-		if err := recordHandoff(opts.Repo, session, cwd, turns, now); err != nil && env.Err != nil {
+		first, last := collector.prompts()
+		if err := recordHandoffPrompts(opts.Repo, session, cwd, first, last, now); err != nil && env.Err != nil {
 			env.errorf("UYARI: Son-Oturum.md yazılamadı: %v\n", err)
 		}
 	}
@@ -312,25 +439,28 @@ func HookFlush(env Env, opts FlushOptions) int {
 	if err != nil {
 		return 0
 	}
-	if err := writePending(ctx.MemoryPath, tool, session, path, reason, turns, now); err != nil && env.Err != nil {
+	if err := writePendingFrom(ctx.MemoryPath, tool, session, path, reason, collector, now); err != nil && env.Err != nil {
 		env.errorf("UYARI: .pending yazılamadı: %v\n", err)
 	}
 	return 0
 }
 
 func writePending(memory, tool, session, path, reason string, turns []turn, now time.Time) error {
-	// Frame each field before clipping. Neither the timestamp nor hook reason identifies a retry.
-	h := sha256.New()
-	fmt.Fprintf(h, "%d:%s%d:%s", len(tool), tool, len(session), session)
+	collector := newTurnCollector(tool, session)
 	for _, t := range turns {
-		fmt.Fprintf(h, "%d:%s%d:%s", len(t.who), t.who, len(t.text), t.text)
+		collector.add(t)
 	}
-	sig := fmt.Sprintf("%x", h.Sum(nil))
+	return writePendingFrom(memory, tool, session, path, reason, collector, now)
+}
+
+func writePendingFrom(memory, tool, session, path, reason string, collector *turnCollector, now time.Time) error {
+	// Frame each field before clipping. Neither the timestamp nor hook reason identifies a retry.
+	sig := collector.signature()
 	stamp := now.Format("20060102-150405")
-	digest, shown := digestBody(turns)
+	digest, shown, clipped := digestBody(collector.recent)
 	// Old Markdown lacks framing: a clipped tail or extra turn-like boundary is ambiguous.
-	canVerify := shown == len(turns) && strings.Count(digest, "\n\n**") == shown-1
-	count := strconv.Itoa(len(turns))
+	canVerify := !clipped && shown == collector.total && strings.Count(digest, "\n\n**") == shown-1
+	count := strconv.Itoa(collector.total)
 	legacy := filepath.Base(path) + "·" + count
 	previous := sessionKey(tool + "\x00" + session + "\x00" + count)
 	body := "<!-- ctx:flush imza=" + sig + " sebep=" + reason + " -->\n" +
@@ -342,7 +472,7 @@ func writePending(memory, tool, session, path, reason string, turns []turn, now 
 		digest + "\n"
 	dir := filepath.Join(memory, filepath.FromSlash(flushDir))
 	keep := store.MemoryConfig(memory).Int("pending_keep_days", pendingKeepDays)
-	return withFlushLock(dir, func() error {
+	err := withFlushLock(dir, func() error {
 		prunePending(dir, keep, now)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -364,6 +494,23 @@ func writePending(memory, tool, session, path, reason string, turns []turn, now 
 		}
 		return writeFlushFile(filepath.Join(dir, tool+"-"+stamp+suffix), body)
 	})
+	if errors.Is(err, errFlushLockTimeout) {
+		// Kilit alinamadi (eszamanli kapanis): ayni imzali dosya varsa yazma;
+		// yoksa zaman damgasi icermeyen sabit adla atomik yaz.
+		return writePendingLockless(dir, tool, sig, body)
+	}
+	return err
+}
+
+func writePendingLockless(dir, tool, sig, body string) error {
+	matches, err := filepath.Glob(filepath.Join(dir, "*-"+sig+".md"))
+	if err != nil {
+		return err
+	}
+	if len(matches) > 0 {
+		return nil
+	}
+	return writeFlushFile(filepath.Join(dir, tool+"-"+sig+".md"), body)
 }
 
 func matchesLegacyDigest(path, legacy, previous, digest string) bool {
@@ -393,14 +540,38 @@ func resetSessionMarkers(session string) {
 	}
 }
 
-// pendingDigests lists the raw digests waiting to be turned into notes.
+// pendingDigests lists the raw digests waiting to be turned into notes, oldest
+// first by modification time (name breaks ties). Name order alone would put a
+// timestamp-free lockless recovery file (`tool-<sig>.md`) after every stamped
+// digest regardless of when it was written.
 func pendingDigests(memory string) []string {
 	hits, err := filepath.Glob(filepath.Join(memory, filepath.FromSlash(flushDir), "*.md"))
 	if err != nil {
 		return nil
 	}
-	sort.Strings(hits)
-	return hits
+	type digestFile struct {
+		path string
+		mod  time.Time
+	}
+	entries := make([]digestFile, 0, len(hits))
+	for _, p := range hits {
+		var mod time.Time
+		if st, err := os.Stat(p); err == nil {
+			mod = st.ModTime()
+		}
+		entries = append(entries, digestFile{p, mod})
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if !entries[i].mod.Equal(entries[j].mod) {
+			return entries[i].mod.Before(entries[j].mod)
+		}
+		return entries[i].path < entries[j].path
+	})
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.path
+	}
+	return out
 }
 
 // pendingKeepDays bounds how long a raw digest waits. A digest is a safety net

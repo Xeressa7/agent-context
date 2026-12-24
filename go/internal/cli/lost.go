@@ -115,6 +115,9 @@ func lostCandidates(current string) (symbols map[string]bool, files []string) {
 // lostCodeExt: an extension that makes `Foo.bar` a file rather than a member.
 var lostCodeExt = map[string]bool{
 	"py": true, "ts": true, "tsx": true, "js": true, "jsx": true, "cjs": true, "mjs": true,
+	"go": true, "rs": true, "java": true, "kt": true, "kts": true, "c": true, "h": true,
+	"cc": true, "cpp": true, "hpp": true, "cs": true, "rb": true, "php": true,
+	"swift": true, "lua": true, "ex": true, "exs": true, "vue": true, "svelte": true,
 	"json": true, "yaml": true, "yml": true, "sql": true, "css": true, "html": true,
 	"bat": true, "sh": true, "ps1": true, "toml": true, "ini": true, "cfg": true,
 	"vbs": true, "xml": true, "txt": true, "md": true, "env": true,
@@ -165,7 +168,10 @@ func lostAdd(out map[string]bool, span string) {
 // LostSymbols returns the notes whose current text names a code identifier or
 // file that is gone from every code repository.
 func LostSymbols(ctx store.Context, repo string) ([]lostHit, error) {
-	all := codeRepos(ctx, repo)
+	all, err := stalenessRepos(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
 	repos := lostRepos(all, ctx)
 	if len(repos) == 0 {
 		return nil, nil
@@ -279,6 +285,8 @@ func lostRepos(repos []codeRepo, ctx store.Context) []codeRepo {
 // without the pathspec a pickaxe over yapit-server ran past two minutes
 // (textconv on binary templates); with it, under two seconds.
 var lostHistoryPaths = []string{"*.py", "*.js", "*.jsx", "*.ts", "*.tsx", "*.cjs", "*.mjs", "*.sql",
+	"*.go", "*.rs", "*.java", "*.kt", "*.kts", "*.c", "*.h", "*.cc", "*.cpp", "*.hpp", "*.cs",
+	"*.rb", "*.php", "*.swift", "*.lua", "*.ex", "*.exs", "*.vue", "*.svelte",
 	"*.bat", "*.sh", "*.ps1", "*.html", "*.css", "*.yaml", "*.yml", "*.toml", "*.cfg", "*.ini", "*.vbs"}
 
 const (
@@ -323,7 +331,7 @@ func historyTokens(repos []codeRepo, missing map[string]bool) (existed map[strin
 			defer wg.Done()
 			for _, re := range chunks {
 				c, cancel := context.WithDeadline(context.Background(), deadline)
-				args := append([]string{"-C", r.dir, "-c", "core.quotepath=off", "log", "--no-merges", "--no-renames",
+				args := append([]string{"-C", r.dir, "-c", "core.quotepath=off", "log", "-m", "--no-renames",
 					"--no-textconv", "--no-color", "-U0", "-p", "--format=", "-G" + re, "--"}, lostHistoryPaths...)
 				cmd := exec.CommandContext(c, "git", args...)
 				var out bytes.Buffer
@@ -368,6 +376,10 @@ func presentTokens(repos []codeRepo, want map[string]bool) map[string]bool {
 		}
 	}
 	for _, r := range repos {
+		realRoot, err := filepath.EvalSymlinks(r.dir)
+		if err != nil {
+			realRoot = r.dir
+		}
 		for _, f := range strings.Split(git(r.dir, "-c", "core.quotepath=off", "ls-files"), "\n") {
 			f = strings.TrimSpace(f)
 			// A module is named by its FILE (`test_proje_kontrol`), not only by
@@ -378,10 +390,26 @@ func presentTokens(repos []codeRepo, want map[string]bool) map[string]bool {
 				continue
 			}
 			path := filepath.Join(r.dir, filepath.FromSlash(f))
-			if st, err := os.Stat(path); err != nil || st.IsDir() || st.Size() > lostMaxFile {
+			// Resolve symlinks on the WHOLE path: an intermediate directory
+			// symlink can point outside the repo while Lstat on the final
+			// component still sees a regular file. Only paths that stay inside
+			// the real repo root are read.
+			real, err := filepath.EvalSymlinks(path)
+			if err != nil {
 				continue
 			}
-			data, err := os.ReadFile(path)
+			rel, err := filepath.Rel(realRoot, real)
+			if err != nil || rel == "." || rel == ".." ||
+				strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				continue
+			}
+			// Lstat: a symlink, FIFO or device is not a file whose text lives
+			// in this repository (following one can leak outside or block).
+			st, err := os.Lstat(real)
+			if err != nil || !st.Mode().IsRegular() || st.Size() > lostMaxFile {
+				continue
+			}
+			data, err := os.ReadFile(real)
 			if err != nil {
 				continue
 			}

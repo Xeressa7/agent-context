@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// errFlushLockTimeout is a sentinel rather than a plain message so callers can
+// recover: a digest's filename already carries its content hash, so writing
+// it un-locked is safe.
+var errFlushLockTimeout = errors.New("kilit bekleme süresi doldu")
+
 // Lock the directory, not the inode replaced by rename. Never steal a lock.
 func withFlushLock(dir string, write func() error) (err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -23,7 +28,7 @@ func withFlushLock(dir string, write func() error) (err error) {
 			return write()
 		}
 		if time.Now().After(deadline) {
-			return errors.New("kilit bekleme süresi doldu")
+			return errFlushLockTimeout
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

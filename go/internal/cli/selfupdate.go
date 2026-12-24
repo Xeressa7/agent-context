@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -13,9 +14,17 @@ import (
 // fetch + fast-forward ile çekilir.
 //
 // Kurallar: kirli ağaçta DURULUR (kullanıcının düzenlemesi ezilmez), derleme
-// OTOMATİK yapılmaz — çalışan binary Windows'ta kilitlidir, sarmalayıcı
-// derlenmemişse Python'a düşer; `ctx doctor` bayatlığı gösterir.
+// OTOMATİK yapılmaz — çalışan binary Windows'ta kilitlidir; `ctx doctor`
+// bayatlığı gösterir.
 // `--check` yalnız bakar, hiçbir şey yazmaz.
+
+// binName is the compiled binary's file name on this platform.
+func binName() string {
+	if runtime.GOOS == "windows" {
+		return "ctx.exe"
+	}
+	return "ctx.bin"
+}
 
 // SelfUpdateOptions mirrors the Python `ctx self-update` flags.
 type SelfUpdateOptions struct {
@@ -108,7 +117,6 @@ func SelfUpdate(env Env, opts SelfUpdateOptions) int {
 		return 2
 	}
 	env.printf("✓ güncellendi: sürüm %s → %s\n", local, readVersion(root))
-	env.printf("  derleme: go varsa `go build -o bin/ctx.exe ./go/cmd/ctx` " +
-		"(yoksa Python sürümü koşar; `ctx doctor` bayatlığı gösterir)\n")
+	env.printf("  derleme: go varsa `go build -o bin/%s ./go/cmd/ctx` (`ctx doctor` bayatlığı gösterir)\n", binName())
 	return 0
 }

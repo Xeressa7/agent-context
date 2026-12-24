@@ -3,12 +3,35 @@ package cli
 import (
 	"io/fs"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
+
+// Note validation comes from THE one engine — the same logic `ctx validate`
+// and the pre-commit hook run. It is never written twice.
+func noteFindings(memory string) (count int, errs, warns []Finding, err error) {
+	notes, err := store.WalkNotes(memory)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	findings, err := Check(memory, false)
+	if err != nil {
+		return len(notes), nil, nil, err
+	}
+	for _, f := range findings {
+		if f.Level == "hata" {
+			errs = append(errs, f)
+		} else {
+			warns = append(warns, f)
+		}
+	}
+	return len(notes), errs, warns, nil
+}
 
 // Doctor reports on the INSTALLATION rather than the notes: is the manifest
 // where it should be, does it point at a reachable memory, is the always-loaded
@@ -86,31 +109,28 @@ func Doctor(env Env, repo string) int {
 	// and the pre-commit hook run. It is never written twice.
 	count := 0
 	var errs, warns []Finding
+	validated := true
 	if isDir {
-		if notes, err := store.WalkNotes(memory); err == nil {
-			count = len(notes)
+		var verr error
+		count, errs, warns, verr = noteFindings(memory)
+		if verr != nil {
+			validated = false
+			check(false, "notlar dogrulanamadi: "+verr.Error())
 		}
-		if findings, err := Check(memory, false); err == nil {
-			for _, f := range findings {
-				if f.Level == "hata" {
-					errs = append(errs, f)
-				} else {
-					warns = append(warns, f)
-				}
+	}
+	if validated {
+		summary := itoa(count) + " not yapisal dogrulamadan gecti"
+		if len(errs) > 0 {
+			summary += " — " + itoa(len(errs)) + " HATA"
+		}
+		check(len(errs) == 0, summary)
+		for i, f := range errs {
+			if i == 5 {
+				env.printf("    (+%d hata daha — 'ctx validate' ile tamamini gor)\n", len(errs)-5)
+				break
 			}
+			env.printf("    ✗ %s · %s\n", f.Path, f.Msg)
 		}
-	}
-	summary := itoa(count) + " not yapisal dogrulamadan gecti"
-	if len(errs) > 0 {
-		summary += " — " + itoa(len(errs)) + " HATA"
-	}
-	check(len(errs) == 0, summary)
-	for i, f := range errs {
-		if i == 5 {
-			env.printf("    (+%d hata daha — 'ctx validate' ile tamamini gor)\n", len(errs)-5)
-			break
-		}
-		env.printf("    ✗ %s · %s\n", f.Path, f.Msg)
 	}
 
 	openFile, err := os.Stat(filepath.Join(memory, "tasks", "OPEN.md"))
@@ -215,31 +235,22 @@ func doctorGlobal(env Env, g store.Context, legacy string) int {
 	readme, err := os.Stat(filepath.Join(g.MemoryPath, "README.md"))
 	check(err == nil && !readme.IsDir(), "memory/README.md var")
 
-	count := 0
-	if notes, err := store.WalkNotes(g.MemoryPath); err == nil {
-		count = len(notes)
-	}
-	var errs, warns []Finding
-	if findings, err := Check(g.MemoryPath, false); err == nil {
-		for _, f := range findings {
-			if f.Level == "hata" {
-				errs = append(errs, f)
-			} else {
-				warns = append(warns, f)
+	count, errs, warns, verr := noteFindings(g.MemoryPath)
+	if verr != nil {
+		check(false, "notlar dogrulanamadi: "+verr.Error())
+	} else {
+		summary := itoa(count) + " not yapisal dogrulamadan gecti"
+		if len(errs) > 0 {
+			summary += " — " + itoa(len(errs)) + " HATA"
+		}
+		check(len(errs) == 0, summary)
+		for i, f := range errs {
+			if i == 5 {
+				env.printf("    (+%d hata daha — 'ctx validate' ile tamamini gor)\n", len(errs)-5)
+				break
 			}
+			env.printf("    ✗ %s · %s\n", f.Path, f.Msg)
 		}
-	}
-	summary := itoa(count) + " not yapisal dogrulamadan gecti"
-	if len(errs) > 0 {
-		summary += " — " + itoa(len(errs)) + " HATA"
-	}
-	check(len(errs) == 0, summary)
-	for i, f := range errs {
-		if i == 5 {
-			env.printf("    (+%d hata daha — 'ctx validate' ile tamamini gor)\n", len(errs)-5)
-			break
-		}
-		env.printf("    ✗ %s · %s\n", f.Path, f.Msg)
 	}
 	openFile, err := os.Stat(filepath.Join(g.MemoryPath, "tasks", "OPEN.md"))
 	check(err == nil && !openFile.IsDir(), "tasks/OPEN.md var")
@@ -284,18 +295,130 @@ var pendingIgnoreWarning = Finding{"uyari", ".gitignore",
 
 // pendingIgnored reports whether the memory's .gitignore keeps the raw session
 // digests out of git. Memories scaffolded before 2026-11-25 had no .gitignore.
+//
+// In a git repository git itself answers (`check-ignore`), so the rule that
+// decides is the rule git will enforce. Without git the file is parsed in line
+// order: a later `!` negation cancels an earlier match, and the last rule that
+// matches the path or its parent directory wins.
 func pendingIgnored(memory string) bool {
+	probes := []string{flushDir + "/ctx-probe.md"}
+	if entries, err := os.ReadDir(filepath.Join(memory, filepath.FromSlash(flushDir))); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				probes = append(probes, flushDir+"/"+entry.Name())
+			}
+		}
+	}
+	_, gitDirErr := os.Stat(filepath.Join(memory, ".git"))
+	hasGitDir := gitDirErr == nil
+	gitDecided := true
+	for _, rel := range probes {
+		err := exec.Command("git", "-C", memory, "check-ignore", "-q", "--", rel).Run()
+		if err == nil {
+			continue // ignored
+		}
+		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
+			return false // not ignored
+		}
+		gitDecided = false
+		break
+	}
+	if gitDecided {
+		return true
+	}
+	if hasGitDir {
+		// git var ama cevap veremedi: belirsizlikte "ignored" deme.
+		return false
+	}
 	raw, err := os.ReadFile(filepath.Join(memory, ".gitignore"))
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		l := strings.Trim(strings.TrimSpace(line), "/")
-		if l == "sessions/.pending" || l == ".pending" || l == "sessions" {
+	return gitignoreIgnoresPending(string(raw))
+}
+
+func gitignorePatternMatches(pat, target string) bool {
+	if pat == target || strings.HasPrefix(target, pat+"/") {
+		return true
+	}
+	ancestor := ""
+	for _, seg := range strings.Split(target, "/") {
+		if ancestor == "" {
+			ancestor = seg
+		} else {
+			ancestor += "/" + seg
+		}
+		if ok, err := path.Match(pat, ancestor); err == nil && ok {
+			return true
+		}
+		if !strings.Contains(pat, "/") {
+			if ok, err := path.Match(pat, seg); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pendingPatternOverlaps reports whether a negation rule can unignore files
+// under sessions/.pending (prefix, glob or basename wildcard); the fallback
+// must stay conservative.
+func pendingPatternOverlaps(pat string) bool {
+	const dir = "sessions/.pending"
+	if pat == "" {
+		return false
+	}
+	// Taban-adi deseni (`!*.md`, `!raw.md`) her derinlikte uygulanir: .pending
+	// altindaki bir dosyayi da acabilir.
+	if !strings.Contains(pat, "/") {
+		return true
+	}
+	if strings.HasPrefix(pat, dir) || strings.HasPrefix(pat, ".pending/") || pat == ".pending" {
+		return true
+	}
+	for _, form := range []string{pat, strings.TrimPrefix(pat, "sessions/")} {
+		for strings.HasPrefix(form, "**/") {
+			form = strings.TrimPrefix(form, "**/")
+		}
+		if form == "" {
+			continue
+		}
+		for _, probe := range []string{dir, ".pending"} {
+			if ok, err := path.Match(form, probe); err == nil && ok {
+				return true
+			}
+		}
+		if gitignorePatternMatches(form, dir+"/ctx-probe.md") {
 			return true
 		}
 	}
 	return false
+}
+
+func gitignoreIgnoresPending(raw string) bool {
+	const target = "sessions/.pending/ctx-probe.md"
+	ignored := false
+	for _, line := range strings.Split(normalizeNewlines(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		neg := strings.HasPrefix(line, "!")
+		if neg {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "!"))
+		}
+		pat := strings.TrimPrefix(strings.Trim(line, "/"), "./")
+		if pat == "" {
+			continue
+		}
+		if neg && pendingPatternOverlaps(pat) {
+			return false
+		}
+		if gitignorePatternMatches(pat, target) {
+			ignored = !neg
+		}
+	}
+	return ignored
 }
 
 // staleBinary reports whether the compiled ctx is older than its sources.
@@ -319,7 +442,7 @@ func staleBinary() []string {
 		}
 	}
 	if binary == "" {
-		return nil // no binary: the wrapper picks Python, staleness is moot
+		return nil // no binary: there is nothing to be stale
 	}
 	info, err := os.Stat(binary)
 	if err != nil {
@@ -364,5 +487,5 @@ func staleBinary() []string {
 		sample += " (+" + itoa(len(newer)-3) + ")"
 	}
 	return []string{"derlenmis ctx BAYAT — " + itoa(len(newer)) +
-		" kaynak daha yeni (" + sample + "); `go build -o bin/ctx.exe ./go/cmd/ctx`"}
+		" kaynak daha yeni (" + sample + "); `go build -o bin/" + binName() + " ./go/cmd/ctx`"}
 }

@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +25,10 @@ const (
 	rulesStart = "<!-- ctx:kurallar:basla -->"
 	rulesEnd   = "<!-- ctx:kurallar:bitir -->"
 )
+
+// errRulesMarkup marks a corrupted marker layout (nested, duplicated or stray
+// markers) that must never be edited automatically.
+var errRulesMarkup = errors.New("kural isaretleri bozuk")
 
 // claudeUserMemory is Claude Code's user-level instruction file.
 func claudeUserMemory() string {
@@ -73,15 +79,33 @@ func upsertBlock(path, block string, write bool) (string, error) {
 	}
 	text := string(raw)
 	start := strings.Index(text, rulesStart)
-	end := strings.Index(text, rulesEnd)
+	end := -1
+	if start >= 0 {
+		after := start + len(rulesStart)
+		if rel := strings.Index(text[after:], rulesEnd); rel >= 0 {
+			end = after + rel
+			if strings.Contains(text[after:end], rulesStart) {
+				return "", fmt.Errorf("%w: ic ice %s", errRulesMarkup, rulesStart)
+			}
+			suffix := text[end+len(rulesEnd):]
+			if strings.Contains(suffix, rulesStart) || strings.Contains(suffix, rulesEnd) {
+				return "", fmt.Errorf("%w: yinelenmis ya da artik isaret", errRulesMarkup)
+			}
+		}
+	} else if strings.Contains(text, rulesEnd) {
+		return "", fmt.Errorf("%w: %s icin acilis yok", errRulesMarkup, rulesEnd)
+	}
 	var updated, status string
 	switch {
-	case start >= 0 && end > start:
+	case start >= 0 && end >= 0:
 		updated = text[:start] + block + text[end+len(rulesEnd):]
 		status = "~"
 		if updated == text {
 			return "=", nil
 		}
+	case start >= 0:
+		// Açılış var, kapanış yok: yarım bloğu bozmamak için dosyaya dokunma.
+		return "", fmt.Errorf("%w: kapanis isareti yok (%s); dosya elle duzeltilmeli", errRulesMarkup, rulesEnd)
 	case text == "":
 		updated, status = block+"\n", "+"
 	default:
@@ -116,9 +140,13 @@ func installRules(memory string, write bool) []string {
 	}
 	if codex := codexUserAgents(); codex != "" {
 		if _, err := os.Stat(filepath.Dir(codex)); err == nil {
-			if status, err := upsertBlock(codex, codexRulesBlock(memory), write); err == nil {
+			if status, err := upsertBlock(codex, codexRulesBlock(memory), write); err != nil {
+				report = append(report, "! "+store.TildePath(codex)+": "+err.Error())
+			} else {
 				report = append(report, status+" "+store.TildePath(codex)+" · kurallar kopyasi")
 			}
+		} else if !os.IsNotExist(err) {
+			report = append(report, "! "+store.TildePath(codex)+": "+err.Error())
 		}
 	}
 	return report
@@ -129,6 +157,46 @@ type RuleOptions struct {
 	Text string
 }
 
+// syncRuleCopy refreshes the generated Codex copy after the source changed.
+// A copy failure is a warning, not a failed rule: the source was written.
+func syncRuleCopy(env Env, memory string) error {
+	codex := codexUserAgents()
+	if codex == "" {
+		return nil
+	}
+	if _, err := os.Stat(codex); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		env.printf("! %s: %s\n", store.TildePath(codex), err)
+		return err
+	}
+	if _, err := upsertBlock(codex, codexRulesBlock(memory), true); err != nil {
+		env.printf("! codex kopyasi guncellenemedi (%s): %s\n", store.TildePath(codex), err)
+		return err
+	}
+	return nil
+}
+
+// validateRuleCopy refuses a corrupted Codex marker layout BEFORE the source
+// rule is written: failing on the copy after the append left a partial success
+// (source changed, command exit 2). Missing or unreadable copies stay warnings.
+func validateRuleCopy(env Env, memory string) error {
+	codex := codexUserAgents()
+	if codex == "" {
+		return nil
+	}
+	if _, err := os.Stat(codex); err != nil {
+		return nil
+	}
+	_, err := upsertBlock(codex, codexRulesBlock(memory), false)
+	if errors.Is(err, errRulesMarkup) {
+		env.printf("! codex kopyasi guncellenemedi (%s): %s\n", store.TildePath(codex), err)
+		return err
+	}
+	return nil
+}
+
 // Rule appends one rule to the personal rules file. A correction becomes a
 // rule in ONE call — the alternative ("edit Kurallar.md when corrected") was a
 // duty written as an instruction, which agents do not reliably perform.
@@ -136,6 +204,11 @@ func Rule(env Env, opts RuleOptions) int {
 	text := strings.Join(strings.Fields(opts.Text), " ")
 	if text == "" {
 		env.printf("HATA: kural metni bos. Ornek: ctx rule \"Talimatsiz commit yok — karar kullanicinin\"\n")
+		return 2
+	}
+	if strings.Contains(text, rulesStart) || strings.Contains(text, rulesEnd) ||
+		strings.Contains(text, "<!--") || strings.Contains(text, "-->") {
+		env.printf("HATA: kural metni yonetim isareti iceremez\n")
 		return 2
 	}
 	g, ok := store.GlobalContext()
@@ -149,8 +222,14 @@ func Rule(env Env, opts RuleOptions) int {
 	for _, existing := range strings.Split(string(raw), "\n") {
 		if strings.EqualFold(strings.TrimSpace(existing), line) {
 			env.printf("= kural zaten var: %s\n", line)
+			if err := syncRuleCopy(env, g.MemoryPath); errors.Is(err, errRulesMarkup) {
+				return 2
+			}
 			return 0
 		}
+	}
+	if err := validateRuleCopy(env, g.MemoryPath); err != nil {
+		return 2
 	}
 	if err := appendLine(path, line); err != nil {
 		env.errorf("HATA: %s yazilamadi: %s\n", store.TildePath(path), err)
@@ -158,10 +237,8 @@ func Rule(env Env, opts RuleOptions) int {
 	}
 	env.printf("✓ kural eklendi (%s): %s\n", store.TildePath(path), line)
 	env.printf("  Her oturumda ~/.claude/CLAUDE.md importuyla yuklenir; bu oturumda hemen uygula.\n")
-	if codex := codexUserAgents(); codex != "" {
-		if _, err := os.Stat(codex); err == nil {
-			upsertBlock(codex, codexRulesBlock(g.MemoryPath), true)
-		}
+	if err := syncRuleCopy(env, g.MemoryPath); errors.Is(err, errRulesMarkup) {
+		return 2
 	}
 	return 0
 }

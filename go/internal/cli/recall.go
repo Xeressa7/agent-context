@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -281,14 +282,8 @@ func HookRecall(env Env, repo string) int {
 	if len(lines) == 0 {
 		return 0
 	}
-	if seenPath != "" {
-		if f, err := os.OpenFile(seenPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			f.WriteString(strings.Join(added, "\n") + "\n")
-			f.Close()
-		}
-	}
 
-	out, err := hookOutputFor(recallEvent,
+	out, err := hookEnvelope(recallEvent,
 		"HAFIZA — `"+filepath.Base(file)+"` dosyasini anan not(lar):\n"+
 			strings.Join(lines, "\n")+"\n"+
 			"Bu dosyada is yapiyorsan notu AC. Not kodla celisiyorsa kod otoriterdir: "+
@@ -296,9 +291,23 @@ func HookRecall(env Env, repo string) int {
 	if err != nil {
 		return 0
 	}
-	env.printf("%s\n", out)
+	if _, err := fmt.Fprintf(env.Out, "%s\n", out); err != nil {
+		return 0
+	}
+	// Seen is recorded only AFTER the output exists and was written: marking a
+	// note seen when the write failed would hide it from the session for good.
+	if seenPath != "" {
+		if f, err := os.OpenFile(seenPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			f.WriteString(strings.Join(added, "\n") + "\n")
+			f.Close()
+		}
+	}
 	return 0
 }
+
+// hookEnvelope is hookOutputFor behind a variable so tests can force a failure;
+// production code never replaces it.
+var hookEnvelope = hookOutputFor
 
 // recallShownPath spells a hit so the agent can open it from its working
 // directory: relative to the manifest for a project, from $HOME for the global

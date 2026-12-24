@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
 func commitCode(t *testing.T, code string, when time.Time, msg string) {
@@ -135,6 +138,121 @@ func TestLostFiles(t *testing.T) {
 		if strings.Contains(out, no) {
 			t.Errorf("%q aday olmamalı:\n%s", no, out)
 		}
+	}
+}
+
+// Go reposunda da geçmiş taranır: silinmiş .go sembolü KAYIP SEMBOL adayıdır
+// (satır silinince de dosya silinince de).
+func TestLostSymbolGoFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		delete bool
+	}{
+		{"satir", false},
+		{"dosya", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, code, mem, t0 := staleArea(t)
+			goFile := filepath.Join(code, "app", "eski.go")
+			writeFile(t, goFile, "package app\n\ndef go_kayip_fonk() int { return 1 }\n")
+			commitCode(t, code, t0.Add(-30*time.Minute), "go eklendi")
+			if tc.delete {
+				gitOK(t, code, "rm", "-q", "app/eski.go")
+			} else {
+				writeFile(t, goFile, "package app\n\ndef yeni_fonk() int { return 1 }\n")
+			}
+			commitCode(t, code, t0.Add(time.Hour), "go sembolu silindi")
+			recallNote(t, mem, "facts/go.md", "## Geçerli\n\n`app/eski.go` icinde `go_kayip_fonk` 1 doner.")
+			gitOK(t, mem, "add", "-A")
+			gitAt(t, mem, t0.Add(2*time.Hour), "commit", "-qm", "go notu")
+
+			out := lostSection(t, root)
+			for _, want := range []string{"KAYIP SEMBOL", "facts/go.md", "sembol: go_kayip_fonk"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("çıktı %q içermiyor:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// Yaygın dil uzantıları hem dosya adı hem geçmiş aramasında sayılır.
+func TestLostCommonLanguageExtensions(t *testing.T) {
+	for _, ext := range []string{"go", "rs", "java", "kt", "kts", "c", "h", "cc", "cpp", "hpp",
+		"cs", "rb", "php", "swift", "lua", "ex", "exs", "vue", "svelte"} {
+		if !lostCodeExt[ext] {
+			t.Errorf("lostCodeExt[%q] eksik", ext)
+		}
+		found := false
+		for _, p := range lostHistoryPaths {
+			if p == "*."+ext {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("lostHistoryPaths *.%s eksik", ext)
+		}
+	}
+}
+
+// Repo içindeki dış dosyaya symlink token'ı present yapmaz: dışarıdaki kod
+// bu repoda yaşıyor sayılmaz.
+func TestPresentTokensSkipsSymlink(t *testing.T) {
+	root := t.TempDir()
+	code := filepath.Join(root, "srv")
+	gitOK(t, root, "init", "--quiet", "srv")
+	outside := filepath.Join(t.TempDir(), "dis.py")
+	writeFile(t, outside, "dis_symbol_adi = 1\n")
+	writeFile(t, filepath.Join(code, "app.py"), "x = 1\n")
+	if err := os.Symlink(outside, filepath.Join(code, "link.py")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	gitOK(t, code, "add", "-A")
+	gitAt(t, code, time.Now().Add(-time.Hour), "commit", "-qm", "ilk")
+
+	present := presentTokens([]codeRepo{{name: "srv", dir: code}}, map[string]bool{"dis_symbol_adi": true})
+	if present["dis_symbol_adi"] {
+		t.Error("symlink hedefindeki token present sayılmamalı")
+	}
+}
+
+// Ara dizin dışarıya symlink ise Lstat son bileşeni regular görse bile dış
+// dosyadaki token present sayılmamalı.
+func TestPresentTokensSkipsSymlinkedIntermediateDir(t *testing.T) {
+	root := t.TempDir()
+	code := filepath.Join(root, "srv")
+	gitOK(t, root, "init", "--quiet", "srv")
+	writeFile(t, filepath.Join(code, "ara", "file.py"), "ic_symbol_adi = 1\n")
+	gitOK(t, code, "add", "-A")
+	gitAt(t, code, time.Now().Add(-time.Hour), "commit", "-qm", "ilk")
+
+	outside := filepath.Join(t.TempDir(), "dis")
+	writeFile(t, filepath.Join(outside, "file.py"), "dis_symbol_adi = 1\n")
+	if err := os.RemoveAll(filepath.Join(code, "ara")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(code, "ara")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+
+	present := presentTokens([]codeRepo{{name: "srv", dir: code}},
+		map[string]bool{"dis_symbol_adi": true, "ic_symbol_adi": true})
+	if present["dis_symbol_adi"] {
+		t.Error("symlink ara dizindeki dis dosyanin token'i present sayilmamali")
+	}
+}
+
+// Git yokken LostSymbols da sessiz kalmaz.
+func TestLostMissingGitIsError(t *testing.T) {
+	root, _, _, _ := staleArea(t)
+	t.Setenv("PATH", t.TempDir())
+	ctx, err := store.LoadContext(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LostSymbols(ctx, root); err == nil || !strings.Contains(err.Error(), "git bulunamadi") {
+		t.Fatalf("git yokken LostSymbols hata vermeli, err = %v", err)
 	}
 }
 

@@ -2,6 +2,8 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -157,6 +159,84 @@ func TestIndexNamesOnlyTier(t *testing.T) {
 	forced, _ := IndexBodyBudgeted(ctx, 0)
 	if !strings.Contains(forced, "**facts/** (41):") {
 		t.Errorf("index_style: adlar bütçeden bağımsız ad kademesi vermeli:\n%s", forced)
+	}
+}
+
+// Çıktı zarfı üretilemezse not "görüldü" işaretlenmemeli: seen yazımı çıktıdan
+// SONRA gelir, aksi halde not bir daha hiç gösterilmezdi.
+func TestRecallSeenWrittenAfterOutput(t *testing.T) {
+	ctx, proj := indexArea(t)
+	recallNote(t, ctx.MemoryPath, "facts/hakedis.md", "Kod: `app/services/seviye_talebi_service.py`")
+	dir := t.TempDir()
+	for _, k := range []string{"TMP", "TEMP", "TMPDIR"} {
+		t.Setenv(k, dir)
+	}
+	isolatedTemp[t.Name()] = true
+
+	file := filepath.Join(proj, "backend", "app", "services", "seviye_talebi_service.py")
+	payload, _ := json.Marshal(map[string]any{
+		"session_id": "seen-sirayla", "cwd": proj,
+		"tool_input": map[string]any{"file_path": file},
+	})
+	orig := hookEnvelope
+	hookEnvelope = func(event, context string) (string, error) {
+		return "", errors.New("zarf uretilemedi")
+	}
+	t.Cleanup(func() { hookEnvelope = orig })
+
+	env, out, _ := testEnv()
+	env.In = strings.NewReader(string(payload))
+	if code := HookRecall(env, ""); code != 0 {
+		t.Fatalf("hook exit = %d", code)
+	}
+	if out.Len() != 0 {
+		t.Errorf("çıktı üretilemeyince sessiz kalmalı: %q", out.String())
+	}
+	if seen := recallSeenPath("seen-sirayla", ""); seen != "" {
+		if _, err := os.Stat(seen); err == nil {
+			t.Error("çıktı üretilemeden seen dosyası yazılmamalı")
+		}
+	}
+
+	hookEnvelope = orig
+	if got := runRecall(t, proj, "seen-sirayla", file); got == "" {
+		t.Error("not görüldü işaretlendiği için ikinci çağrıda gelmedi")
+	}
+}
+
+// Çıktı yazımı başarısız olursa seen dosyasına not eklenmez; sonraki sağlıklı
+// çağrıda not yine gelir.
+type failingOutput struct{}
+
+func (failingOutput) Write([]byte) (int, error) { return 0, errors.New("yazma hatasi") }
+
+func TestRecallOutputWriteFailureDoesNotMarkSeen(t *testing.T) {
+	ctx, proj := indexArea(t)
+	recallNote(t, ctx.MemoryPath, "facts/hakedis.md", "Kod: `app/services/seviye_talebi_service.py`")
+	dir := t.TempDir()
+	for _, k := range []string{"TMP", "TEMP", "TMPDIR"} {
+		t.Setenv(k, dir)
+	}
+	isolatedTemp[t.Name()] = true
+
+	file := filepath.Join(proj, "backend", "app", "services", "seviye_talebi_service.py")
+	payload, _ := json.Marshal(map[string]any{
+		"session_id": "yazma-hatasi", "cwd": proj,
+		"tool_input": map[string]any{"file_path": file},
+	})
+	env, _, _ := testEnv()
+	env.Out = failingOutput{}
+	env.In = strings.NewReader(string(payload))
+	if code := HookRecall(env, ""); code != 0 {
+		t.Fatalf("hook exit = %d", code)
+	}
+	if seen := recallSeenPath("yazma-hatasi", ""); seen != "" {
+		if info, err := os.Stat(seen); err == nil && info.Size() > 0 {
+			t.Errorf("çıktı yazılamadan seen dosyasına not eklenmemeli: %q", readFile(t, seen))
+		}
+	}
+	if got := runRecall(t, proj, "yazma-hatasi", file); !strings.Contains(got, "hakedis.md") {
+		t.Errorf("sağlıklı çağrıda not yine gelmeli: %q", got)
 	}
 }
 

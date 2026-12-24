@@ -221,6 +221,119 @@ func TestRunHookFlushAliases(t *testing.T) {
 	}
 }
 
+func TestRunCloseHelp(t *testing.T) {
+	for _, argv := range [][]string{{"close", "--help"}, {"close", "-h"}} {
+		env, _ := testEnv()
+		if code := run(env, argv); code != 0 {
+			t.Errorf("run(%v) = %d, want 0", argv, code)
+		}
+	}
+	env, _ := testEnv()
+	if code := run(env, []string{"close", "--bilinmeyen"}); code != 2 {
+		t.Errorf("bilinmeyen secenek = %d, want 2", code)
+	}
+}
+
+func TestRunRuleHelpAndUnknownFlag(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	mem := filepath.Join(home, "mem")
+	write(t, filepath.Join(mem, "ctx.yaml"), "kind: personal\nproject: kisisel\n")
+	write(t, filepath.Join(mem, "README.md"), "# h\n")
+	t.Setenv("CTX_GLOBAL", mem)
+	t.Setenv("CODEX_HOME", filepath.Join(home, "codex-yok"))
+	rules := filepath.Join(mem, "profil", "Kurallar.md")
+	before := "# Kurallar\n\n- mevcut\n"
+	write(t, rules, before)
+
+	for _, argv := range [][]string{{"rule", "--help"}, {"rule", "-h"}} {
+		env, _ := testEnv()
+		if code := run(env, argv); code != 0 {
+			t.Errorf("run(%v) = %d, want 0", argv, code)
+		}
+	}
+	env, _ := testEnv()
+	if code := run(env, []string{"rule", "--bilinmeyen"}); code != 2 {
+		t.Errorf("bilinmeyen bayrak = %d, want 2", code)
+	}
+	raw, err := os.ReadFile(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != before {
+		t.Errorf("bayrak/yardim kural dosyasina yazilmamali:\\n%s", string(raw))
+	}
+}
+
+func TestRunRuleDoubleDashAndDashText(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	mem := filepath.Join(home, "mem")
+	write(t, filepath.Join(mem, "ctx.yaml"), "kind: personal\nproject: kisisel\n")
+	write(t, filepath.Join(mem, "README.md"), "# h\n")
+	t.Setenv("CTX_GLOBAL", mem)
+	t.Setenv("CODEX_HOME", filepath.Join(home, "codex-yok"))
+	rules := filepath.Join(mem, "profil", "Kurallar.md")
+	write(t, rules, "# Kurallar\n\n- mevcut\n")
+	runRule := func(args ...string) (int, string) {
+		env, out := testEnv()
+		return run(env, append([]string{"rule"}, args...)), out.String()
+	}
+	readRules := func() string {
+		raw, err := os.ReadFile(rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	if code, out := runRule("--", "--help"); code != 0 {
+		t.Fatalf("ctx rule -- \"--help\": exit %d %q", code, out)
+	}
+	if !strings.Contains(readRules(), "- --help\n") {
+		t.Errorf("-- sonrasi --help metin olarak eklenmeli:\n%s", readRules())
+	}
+	if code, out := runRule("- önce test et"); code != 0 {
+		t.Fatalf("ctx rule \"- önce test et\": exit %d %q", code, out)
+	}
+	if !strings.Contains(readRules(), "- önce test et\n") {
+		t.Errorf("tire+boslukla baslayan arguman metin kabul edilmeli:\n%s", readRules())
+	}
+	before := readRules()
+	if code, out := runRule("test", "--help", "kullan"); code != 2 {
+		t.Fatalf("sonraki --help bilinmeyen bayrak olmali: exit %d %q", code, out)
+	} else if !strings.Contains(out, "HATA: bilinmeyen secenek: --help") {
+		t.Errorf("bilinmeyen bayrak mesaji: %q", out)
+	}
+	if got := readRules(); got != before {
+		t.Errorf("bilinmeyen bayrak dosyaya yazmamali:\n%s", got)
+	}
+}
+
+func TestRunSearchJoinsPositionalWords(t *testing.T) {
+	proj := searchFixture(t)
+	mem := filepath.Join(filepath.Dir(proj), "mem")
+	write(t, filepath.Join(mem, "facts", "ozel.md"),
+		"---\ntitle: Ozel\ndescription: x\nstatus: active\nupdated: 2026-08-13\n---\n\nikinci kelime burada\n")
+	env, out := testEnv()
+	if code := run(env, []string{"search", "--repo", proj, "yokkelime", "ikinci"}); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	if !strings.Contains(out.String(), "ozel.md") {
+		t.Errorf("ikinci kelime sorguya katilmali:\\n%s", out.String())
+	}
+}
+
+func TestRunSearchNegativeTop(t *testing.T) {
+	proj := searchFixture(t)
+	env, out := testEnv()
+	if code := run(env, []string{"search", "--repo", proj, "billing", "--top", "-1"}); code != 2 {
+		t.Errorf("negatif --top = %d, want 2 (cikti: %s)", code, out.String())
+	}
+}
+
 func TestUsageShowsOnlyEnglishFlags(t *testing.T) {
 	for _, eski := range []string{"--yaz", "--kuru", "--kontrol", "--tam", "--not ", "--yok", "--tarihce", "--proje ", "--arac", "--sebep"} {
 		if strings.Contains(usage, eski) {

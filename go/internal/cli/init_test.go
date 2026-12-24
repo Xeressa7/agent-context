@@ -186,6 +186,74 @@ func TestInitReportsDifferingSkillAndUpdateOverwrites(t *testing.T) {
 	}
 }
 
+// Yarım kalmış hafıza (dizin var, git yok, iskelet eksik) ikinci init'te
+// tamamlanır; var olan dosyalara dokunulmaz.
+func TestInitCompletesHalfMadeMemory(t *testing.T) {
+	root := t.TempDir()
+	chdir(t, root)
+	mem := filepath.Join(root, ".memory")
+	writeFile(t, filepath.Join(mem, "facts", "eski.md"), "benim eski notum\n")
+	writeFile(t, filepath.Join(mem, "README.md"), "benim readme\n")
+	writeFile(t, filepath.Join(mem, ".gitignore"), "benim-klasorum/\n")
+	env, _, _ := testEnv()
+	if code := Init(env, InitOptions{Project: "deneme", Role: "current", Components: "app"}); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	for _, d := range []string{"tasks", "sessions", "facts", "decisions", "pitfalls"} {
+		if info, err := os.Stat(filepath.Join(mem, d)); err != nil || !info.IsDir() {
+			t.Errorf("%s dizini eksik: %v", d, err)
+		}
+	}
+	for _, d := range []string{"facts", "decisions", "pitfalls"} {
+		if _, err := os.Stat(filepath.Join(mem, d, ".gitkeep")); err != nil {
+			t.Errorf("%s/.gitkeep eksik: %v", d, err)
+		}
+	}
+	for _, f := range []string{"tasks/OPEN.md", "sessions/CURRENT.md"} {
+		if _, err := os.Stat(filepath.Join(mem, f)); err != nil {
+			t.Errorf("%s eksik: %v", f, err)
+		}
+	}
+	if got := readFile(t, filepath.Join(mem, "facts", "eski.md")); got != "benim eski notum\n" {
+		t.Errorf("mevcut not ezildi:\n%s", got)
+	}
+	if got := readFile(t, filepath.Join(mem, "README.md")); got != "benim readme\n" {
+		t.Errorf("mevcut README ezildi:\n%s", got)
+	}
+	if got := readFile(t, filepath.Join(mem, ".gitignore")); !strings.Contains(got, "benim-klasorum/") ||
+		!strings.Contains(got, "sessions/.pending/") {
+		t.Errorf(".gitignore mevcut satırı korumalı ve eksik satırı eklemeli:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(mem, ".git")); err != nil {
+		t.Errorf("git repo'su kurulmalı: %v", err)
+	}
+}
+
+func TestInitProjectMemoryPermissions(t *testing.T) {
+	if isWindows() {
+		t.Skip("Windows'ta izin biti yok")
+	}
+	root := t.TempDir()
+	chdir(t, root)
+	env, _, _ := testEnv()
+	if code := Init(env, InitOptions{Project: "deneme", Role: "current", Components: "app"}); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	mem := filepath.Join(root, ".memory")
+	for _, d := range []string{mem, filepath.Join(mem, "facts")} {
+		info, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Errorf("%s izni %o, 0755 beklenir", d, info.Mode().Perm())
+		}
+	}
+	if info, err := os.Stat(filepath.Join(mem, "README.md")); err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("README izni %v (err=%v), 0644 beklenir", info.Mode().Perm(), err)
+	}
+}
+
 func TestSyncSkillsMigratesLegacyNames(t *testing.T) {
 	root := t.TempDir()
 	chdir(t, root)
@@ -234,5 +302,66 @@ func TestSyncSkillsLegacyAndNewBothExist(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(skipped, "\n"), "ikisi de var") {
 		t.Errorf("rapor beklenir: %v", skipped)
+	}
+}
+
+// Proje .gitignore'u bir symlink ise hedefine yazılmaz, hedef yaratılmaz;
+// kurulum uyarıyla sürer.
+func TestInitLeavesSymlinkGitignoreUntouched(t *testing.T) {
+	if isWindows() {
+		t.Skip("symlink kurulumu Windows'ta farklı")
+	}
+	root := t.TempDir()
+	chdir(t, root)
+	hedef := filepath.Join(root, "hedef-gitignore")
+	link := filepath.Join(root, ".gitignore")
+	if err := os.Symlink(hedef, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	env, out, _ := testEnv()
+	if code := Init(env, InitOptions{Project: "deneme", Role: "current", Components: "app"}); code != 0 {
+		t.Fatalf("exit = %d:\n%s", code, out.String())
+	}
+	if _, err := os.Stat(hedef); !os.IsNotExist(err) {
+		t.Errorf("symlink hedefi oluşturulmamalı (err=%v)", err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink .gitignore korunmalı: %v %v", info, err)
+	}
+	if !strings.Contains(out.String(), "! .gitignore symlink — DOKUNULMADI") {
+		t.Errorf("symlink uyarısı raporda olmalı:\n%s", out.String())
+	}
+}
+
+// Kırık symlink "yok" sayılmaz: completeMemory onu silmez/değiştirmez ve
+// hedef dosyayı yaratmaz; normal eksik dosya hâlâ oluşur.
+func TestCompleteMemoryLeavesBrokenSymlinkUntouched(t *testing.T) {
+	root := t.TempDir()
+	mem := filepath.Join(root, ".memory")
+	if err := os.MkdirAll(filepath.Join(mem, "facts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hedef := filepath.Join(root, "hedef.md")
+	link := filepath.Join(mem, "README.md")
+	if err := os.Symlink(hedef, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	created, err := completeMemory(mem, "deneme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(link)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("kırık symlink silinmemeli/değişmemeli: %v %v", info, err)
+	}
+	if _, err := os.Stat(hedef); !os.IsNotExist(err) {
+		t.Errorf("symlink hedefi oluşturulmamalı (err=%v)", err)
+	}
+	if _, err := os.Lstat(filepath.Join(mem, "tasks", "OPEN.md")); err != nil {
+		t.Errorf("normal eksik dosya oluşmalı: %v", err)
+	}
+	joined := strings.Join(created, "\n")
+	if !strings.Contains(joined, "README.md symlink") || !strings.Contains(joined, "DOKUNULMADI") {
+		t.Errorf("symlink uyarısı raporda olmalı: %v", created)
 	}
 }

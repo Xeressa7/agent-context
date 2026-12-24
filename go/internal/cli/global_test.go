@@ -233,6 +233,54 @@ func TestStaleNoopOnPersonal(t *testing.T) {
 	}
 }
 
+// Kişisel hafıza özeldir: kök + dizinler 0700, dosyalar 0600.
+func TestBootstrapGlobalPrivatePermissions(t *testing.T) {
+	if isWindows() {
+		t.Skip("Windows'ta izin biti yok")
+	}
+	home := t.TempDir()
+	fakeHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("CTX_GLOBAL", "")
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(home, "proje")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, cwd)
+	env, out, _ := testEnv()
+	if code := BootstrapGlobal(env, GlobalBootstrapOptions{}); code != 0 {
+		t.Fatalf("exit = %d:\n%s", code, out.String())
+	}
+	mem := filepath.Join(home, ".memory")
+	for _, d := range []string{mem, filepath.Join(mem, "facts"), filepath.Join(mem, profileDir)} {
+		info, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("%s izni %o, 0700 beklenir", d, info.Mode().Perm())
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(mem, "README.md"),
+		filepath.Join(mem, "tasks", "OPEN.md"),
+		filepath.Join(mem, "sessions", "CURRENT.md"),
+		filepath.Join(mem, profileDir, "Kimlik.md"),
+		filepath.Join(mem, profileDir, "Kurallar.md"),
+	} {
+		info, err := os.Stat(f)
+		if err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s izni %o, 0600 beklenir", f, info.Mode().Perm())
+		}
+	}
+}
+
 func TestBootstrapGlobalIdempotentAndWritesNothingInCwd(t *testing.T) {
 	home := t.TempDir()
 	fakeHome(t, home)
@@ -294,5 +342,122 @@ func TestBootstrapGlobalIdempotentAndWritesNothingInCwd(t *testing.T) {
 	// Başka hafızayı gösteren config ezilmez.
 	if code, _ := ensureGlobalConfig(filepath.Join(home, "baska"), true); code != 1 {
 		t.Errorf("farklı global_memory ezilmemeli, kod 1 beklenir: %d", code)
+	}
+}
+
+// completeStructure kırık symlinki "yok" saymaz: hedefe yazmaz, uyarır.
+func TestCompleteStructureLeavesBrokenSymlinkUntouched(t *testing.T) {
+	root := t.TempDir()
+	mem := filepath.Join(root, "mem")
+	if err := os.MkdirAll(mem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hedef := filepath.Join(root, "hedef.md")
+	link := filepath.Join(mem, "README.md")
+	if err := os.Symlink(hedef, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	out := strings.Join(completeStructure(mem, true), "\n")
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("kırık symlink korunmalı: %v %v", info, err)
+	}
+	if _, err := os.Stat(hedef); !os.IsNotExist(err) {
+		t.Errorf("symlink hedefi oluşturulmamalı (err=%v)", err)
+	}
+	if _, err := os.Lstat(filepath.Join(mem, "tasks", "OPEN.md")); err != nil {
+		t.Errorf("normal eksik dosya oluşmalı: %v", err)
+	}
+	if !strings.Contains(out, "README.md symlink") || !strings.Contains(out, "DOKUNULMADI") {
+		t.Errorf("symlink uyarısı raporda olmalı:\n%s", out)
+	}
+}
+
+// Genel kurulumda .gitignore symlink ise (kırık dahil) hedefi değiştirilmez,
+// hedef dosya yaratılmaz; uyarı verilir.
+func TestBootstrapGlobalLeavesSymlinkGitignoreUntouched(t *testing.T) {
+	if isWindows() {
+		t.Skip("symlink kurulumu Windows'ta farklı")
+	}
+	home := t.TempDir()
+	fakeHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("CTX_GLOBAL", "")
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(home, "proje")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, cwd)
+	mem := filepath.Join(home, ".memory")
+	if err := os.MkdirAll(mem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hedef := filepath.Join(home, "gitignore-hedef")
+	link := filepath.Join(mem, ".gitignore")
+	if err := os.Symlink(hedef, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	env, out, _ := testEnv()
+	BootstrapGlobal(env, GlobalBootstrapOptions{})
+	if _, err := os.Stat(hedef); !os.IsNotExist(err) {
+		t.Errorf("symlink hedefi oluşturulmamalı (err=%v)", err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink .gitignore korunmalı: %v %v", info, err)
+	}
+	if !strings.Contains(out.String(), "! .gitignore symlink — DOKUNULMADI") {
+		t.Errorf("symlink uyarısı raporda olmalı:\n%s", out.String())
+	}
+}
+
+// scaffoldMemory mevcut .gitignore symlink'ine de dokunmaz.
+func TestScaffoldMemoryLeavesSymlinkGitignoreUntouched(t *testing.T) {
+	if isWindows() {
+		t.Skip("symlink kurulumu Windows'ta farklı")
+	}
+	root := t.TempDir()
+	mem := filepath.Join(root, "mem")
+	if err := os.MkdirAll(mem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hedef := filepath.Join(root, "hedef-gitignore")
+	link := filepath.Join(mem, ".gitignore")
+	if err := os.Symlink(hedef, link); err != nil {
+		t.Skipf("symlink kurulamadı: %v", err)
+	}
+	warnings, err := scaffoldMemory(mem, "kisisel", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(hedef); !os.IsNotExist(err) {
+		t.Errorf("symlink hedefi oluşturulmamalı (err=%v)", err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink .gitignore korunmalı: %v %v", info, err)
+	}
+	if !strings.Contains(strings.Join(warnings, "\n"), "! .gitignore symlink — DOKUNULMADI") {
+		t.Errorf("symlink uyarısı raporda olmalı: %v", warnings)
+	}
+}
+
+// settings.json yazılamazsa BootstrapGlobal 1 döner.
+func TestBootstrapGlobalInstallFailureExitCode(t *testing.T) {
+	home := t.TempDir()
+	fakeHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("CTX_GLOBAL", "")
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "settings.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(home, "proje")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, cwd)
+	env, out, _ := testEnv()
+	if code := BootstrapGlobal(env, GlobalBootstrapOptions{}); code != 1 {
+		t.Errorf("settings.json yazılamazken exit = %d, beklenen 1:\n%s", code, out.String())
 	}
 }

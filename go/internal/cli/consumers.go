@@ -163,8 +163,9 @@ func registerConsumer(memory, repo string, write bool) []string {
 			if werr := writeText(cfgPath, text); werr != nil {
 				return []string{"! ctx.yaml yazılamadı — elle ekleyin"}
 			}
+			return []string{"+ consumers: [" + rel + "] (ctx.yaml oluşturuldu)"}
 		}
-		return []string{"+ consumers: [" + rel + "] (ctx.yaml oluşturuldu)"}
+		return []string{"+ consumers: [" + rel + "] (ctx.yaml oluşturulacak)"}
 	}
 	updated, status := addConsumerLine(normalizeNewlines(string(raw)), rel)
 	if status == "eklendi" && write {

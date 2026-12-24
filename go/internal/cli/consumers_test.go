@@ -101,6 +101,36 @@ func TestRegisterConsumer(t *testing.T) {
 	}
 }
 
+// ctx.yaml yokken kuru koşum "oluşturuldu" dememeli (dosya yazılmadı).
+func TestRegisterConsumerDryRunMissingCtxYaml(t *testing.T) {
+	root := t.TempDir()
+	mem := filepath.Join(root, "mem")
+	if err := os.MkdirAll(mem, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := registerConsumer(mem, repo, false)
+	if len(got) != 1 || !strings.Contains(got[0], "oluşturulacak") {
+		t.Fatalf("kuru rapor %q, 'oluşturulacak' beklenir", got)
+	}
+	if strings.Contains(got[0], "oluşturuldu") {
+		t.Fatalf("kuru koşum yazıldı dememeli: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(mem, "ctx.yaml")); !os.IsNotExist(err) {
+		t.Errorf("kuru koşum ctx.yaml yazmamalı (err=%v)", err)
+	}
+	got = registerConsumer(mem, repo, true)
+	if len(got) != 1 || !strings.Contains(got[0], "oluşturuldu") {
+		t.Fatalf("gerçek yazım raporu %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(mem, "ctx.yaml")); err != nil {
+		t.Errorf("ctx.yaml yazılmalı: %v", err)
+	}
+}
+
 func TestRegisterConsumerUnknownForm(t *testing.T) {
 	mem, _ := consumerArea(t)
 	blok := "pii_profiles: [tr]\nconsumers:\n  - ..\n  - ../sunc\n"

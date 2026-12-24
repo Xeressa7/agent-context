@@ -165,6 +165,77 @@ func TestSetManifestLineSkipsIndentedAndComments(t *testing.T) {
 	}
 }
 
+func TestSetManifestLineDropsIndentedBody(t *testing.T) {
+	in := "version: 1\nindex_budget:\n  foo: bar\nrole: current\n"
+	if got := setManifestLine(in, "index_budget", strp("6000")); got !=
+		"version: 1\nindex_budget: 6000\nrole: current\n" {
+		t.Errorf("girintili govde kalmalıydı degil; cikti:\\n%q", got)
+	}
+	if got := setManifestLine(in, "index_budget", nil); got != "version: 1\nrole: current\n" {
+		t.Errorf("silmede girintili govde de silinmeli:\\n%q", got)
+	}
+}
+
+func TestSetManifestLineDropsBodyAcrossBlankAndComments(t *testing.T) {
+	// Boş satır anahtarla gövde arasında: gövde yine de kaldırılmalı.
+	blank := "version: 1\nindex_budget:\n\n  foo: bar\nrole: current\n"
+	if got := setManifestLine(blank, "index_budget", strp("6000")); got !=
+		"version: 1\nindex_budget: 6000\nrole: current\n" {
+		t.Errorf("bos satirli govde kaldirilmali:\n%q", got)
+	}
+	// Araya giren (girintisiz) yorum da gövdeye dahil bölgededir.
+	comment := "version: 1\nindex_budget:\n# eski govde\n  foo: bar\nrole: current\n"
+	if got := setManifestLine(comment, "index_budget", strp("6000")); got !=
+		"version: 1\nindex_budget: 6000\nrole: current\n" {
+		t.Errorf("ara yorumlu govde kaldirilmali:\n%q", got)
+	}
+	// Gövde sonrasındaki bağımsız yorum korunur.
+	after := "version: 1\nindex_budget:\n  foo: bar\n# bagimsiz\nrole: current\n"
+	if got := setManifestLine(after, "index_budget", strp("6000")); got !=
+		"version: 1\nindex_budget: 6000\n# bagimsiz\nrole: current\n" {
+		t.Errorf("govde sonrasi bagimsiz yorum korunmali:\n%q", got)
+	}
+}
+
+func TestPreferencesEkonomikDropsIndentedBodyKeepsComments(t *testing.T) {
+	in := "# proje manifesti\nversion: 1\nproject: deneme\nmemory_path: ../mem\n" +
+		"index_budget:\n  foo: bar\nrole: current\n"
+	repo := prefRepo(t, in)
+	env, out, _ := testEnv()
+	if code := Preferences(env, PreferencesOptions{Repo: repo, Profile: "ekonomik"}); code != 0 {
+		t.Fatalf("exit = %d: %s", code, out.String())
+	}
+	got := norm(readFile(t, filepath.Join(repo, "context.yaml")))
+	if strings.Contains(got, "foo: bar") {
+		t.Errorf("eski blok govdesi kalmamali:\\n%s", got)
+	}
+	if !strings.Contains(got, "index_budget: 6000\n") {
+		t.Errorf("index_budget: 6000 yazilmali:\\n%s", got)
+	}
+	if !strings.Contains(got, "# proje manifesti\n") || !strings.Contains(got, "role: current\n") {
+		t.Errorf("yorum/sonraki anahtar korunmali:\\n%s", got)
+	}
+}
+
+// Bağımsız girintili yorum satırı gövde sanılmamalı: silinmeden korunur.
+func TestSetManifestLineKeepsIndentedComment(t *testing.T) {
+	in := "role: current\nindex_budget: 5\n  # ayriti\nother: 1\n"
+	want := "role: current\nindex_budget: 6000\n  # ayriti\nother: 1\n"
+	if got := setManifestLine(in, "index_budget", strp("6000")); got != want {
+		t.Errorf("girintili yorum silinmemeli:\ngot:  %q\nwant: %q", got, want)
+	}
+	wantDel := "role: current\n  # ayriti\nother: 1\n"
+	if got := setManifestLine(in, "index_budget", nil); got != wantDel {
+		t.Errorf("silmede girintili yorum korunmali:\ngot:  %q\nwant: %q", got, wantDel)
+	}
+	// Gerçek gövde hâlâ silinir, sonrasındaki girintili yorum korunur.
+	body := "index_budget:\n  foo: bar\n  # ayriti\nother: 1\n"
+	wantBody := "index_budget: 6000\n  # ayriti\nother: 1\n"
+	if got := setManifestLine(body, "index_budget", strp("6000")); got != wantBody {
+		t.Errorf("gercek govde silinmeli, yorum kalmali:\ngot:  %q\nwant: %q", got, wantBody)
+	}
+}
+
 func TestSetManifestLineKeepsCRLF(t *testing.T) {
 	// Girdi ham CRLF de olsa çıktı normalize \n'dir — platform satır sonu
 	// yazımda geri konur (writeText), tıpkı Python'un metin kipi gibi.

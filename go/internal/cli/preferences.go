@@ -79,14 +79,46 @@ func setManifestLine(text, key string, value *string) string {
 	}
 	var out []string
 	found := false
-	for _, line := range lines {
+	isIndented := func(line string) bool {
+		return len(line) > 0 && (line[0] == ' ' || line[0] == '	')
+	}
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		code := strings.SplitN(line, "#", 2)[0]
 		name, _, hasColon := strings.Cut(strings.TrimSpace(code), ":")
-		indented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
-		if !found && hasColon && strings.TrimSpace(name) == key && !indented {
+		if !found && hasColon && strings.TrimSpace(name) == key && !isIndented(line) {
 			found = true
 			if value != nil {
 				out = append(out, key+": "+*value)
+			}
+			// Anahtarın blok gövdesi: ilk üst düzey (girintisiz, yorum/boş
+			// olmayan) satıra kadar boş/yorum/girintili satırları gözet;
+			// bölgede girintili GÖVDE (yorum olmayan) varsa gövdeyi ve
+			// öncesindeki boş/yorum satırlarını at, gövde sonrası bağımsız
+			// yorumu (girintili olsa da) koru.
+			end := i + 1
+			for end < len(lines) {
+				trimmed := strings.TrimSpace(lines[end])
+				if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !isIndented(lines[end]) {
+					break
+				}
+				end++
+			}
+			isBody := func(line string) bool {
+				if !isIndented(line) {
+					return false
+				}
+				trimmed := strings.TrimSpace(line)
+				return trimmed != "" && !strings.HasPrefix(trimmed, "#")
+			}
+			lastBody := -1
+			for j := i + 1; j < end; j++ {
+				if isBody(lines[j]) {
+					lastBody = j
+				}
+			}
+			if lastBody >= 0 {
+				i = lastBody
 			}
 			continue
 		}

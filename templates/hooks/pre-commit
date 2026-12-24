@@ -1,4 +1,5 @@
 #!/bin/sh
+# ctx-owned: pre-commit v1
 # Hafiza deposu pre-commit — bilgi-kalitesi kapisi.
 #
 # Dogrulama mantigi BURADA YASAMAZ: tek motor `ctx validate`'tir; bu kanca
@@ -11,9 +12,9 @@
 # Kurulum: git config core.hooksPath .githooks
 # Atlatma (bilerek): git commit --no-verify
 
-# Aracin KENDISI cagrilir, implementasyonu DEGIL: `bin/ctx` sarmalayicisi once
-# derlenmis binary'yi, yoksa Python'u secer. Boylece bu kanca, Go gecisi
-# bitip Python emekliye ayrildiginda degismek zorunda kalmaz.
+# Aracin KENDISI cagrilir, implementasyonu DEGIL: `bin/ctx` sarmalayicisi
+# derlenmis binary'yi (ctx.exe ya da ctx.bin) calistirir. Boylece bu kanca
+# binary yolundan bagimsiz kalir.
 CTX="$HOME/.agent-context/bin/ctx"
 
 if [ ! -x "$CTX" ] && [ ! -f "$CTX" ]; then

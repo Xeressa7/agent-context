@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -53,6 +54,103 @@ func oneLine(s string, limit int) string {
 	return clip(strings.Join(strings.Fields(s), " "), limit)
 }
 
+var (
+	// Unicode-bilincli: ASCII disi adres parcalari da tum adres olarak maskelenir.
+	handoffEmailPattern = regexp.MustCompile(`[^\s@]+@[^\s@]+\.[^\s@]+`)
+	// Atanmis deger bosluk/satir sonuna kadar (tirnakliysa AYNI tirnagin
+	// kapanisina kadar) maskelenir; uzunluk siniri yok. Hangi tirnagin
+	// kapattigi acilis tirnagina bagli oldugundan deger elle ayristirilir
+	// (RE2 geri referans desteklemez).
+	handoffSecretPattern = regexp.MustCompile(
+		`(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b(['"]?)(\s*[:=]\s*)`)
+	handoffTokenPattern = regexp.MustCompile(`[A-Za-z0-9+/=_.-]{16,}`)
+)
+
+// redactSecrets masks the value of every assigned secret. A leading quote is
+// closed only by the SAME quote (backslash escapes the next char); an unquoted
+// value runs to the next whitespace or end of line.
+func redactSecrets(s string) string {
+	matches := handoffSecretPattern.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	pos := 0
+	for _, m := range matches {
+		if m[0] < pos {
+			continue
+		}
+		b.WriteString(s[pos:m[1]])
+		i := m[1]
+		if i >= len(s) {
+			pos = i
+			continue
+		}
+		if q := s[i]; q == '"' || q == '\'' {
+			j := i + 1
+			closed := false
+			for j < len(s) {
+				if s[j] == '\\' && j+1 < len(s) {
+					j += 2
+					continue
+				}
+				if s[j] == q {
+					closed = true
+					break
+				}
+				if s[j] == '\n' || s[j] == '\r' {
+					break
+				}
+				j++
+			}
+			b.WriteByte(q)
+			b.WriteString("***")
+			if closed {
+				b.WriteByte(q)
+				pos = j + 1
+			} else {
+				pos = j
+			}
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] != ' ' && s[j] != '	' && s[j] != '\n' && s[j] != '\r' {
+			j++
+		}
+		if j == i {
+			pos = i
+			continue
+		}
+		b.WriteString("***")
+		pos = j
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+// redactPrompt masks e-mail addresses, assigned secrets and mixed letter+digit
+// token-like runs before a raw prompt reaches the personal handoff card.
+// Ordinary short prose is left untouched.
+func redactPrompt(s string) string {
+	s = handoffEmailPattern.ReplaceAllString(s, "[eposta]")
+	s = redactSecrets(s)
+	return handoffTokenPattern.ReplaceAllStringFunc(s, func(run string) string {
+		var letter, digit bool
+		for _, r := range run {
+			switch {
+			case r >= '0' && r <= '9':
+				digit = true
+			case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
+				letter = true
+			}
+		}
+		if letter && digit {
+			return "[gizli]"
+		}
+		return run
+	})
+}
+
 // userPrompts returns the user's real prompts (synthetic harness messages
 // excluded), first and last.
 func userPrompts(turns []turn) (first, last string) {
@@ -65,7 +163,7 @@ func userPrompts(turns []turn) (first, last string) {
 		}
 		last = t.text
 	}
-	return oneLine(first, 160), oneLine(last, 160)
+	return oneLine(redactPrompt(first), 160), oneLine(redactPrompt(last), 160)
 }
 
 // syntheticPrompt is a message the harness, not the user, put in the user
@@ -130,11 +228,17 @@ func updateHandoff(path, card, session string) error {
 
 // recordHandoff is called by the SessionEnd flush.
 func recordHandoff(repo, session, cwd string, turns []turn, now time.Time) error {
+	first, last := userPrompts(turns)
+	return recordHandoffPrompts(repo, session, cwd, first, last, now)
+}
+
+// recordHandoffPrompts writes a card from already-formatted first/last prompts
+// so the streaming close path need not retain the whole transcript.
+func recordHandoffPrompts(repo, session, cwd, first, last string, now time.Time) error {
 	g, ok := store.GlobalContext()
 	if !ok {
 		return nil
 	}
-	first, last := userPrompts(turns)
 	if first == "" {
 		return nil
 	}

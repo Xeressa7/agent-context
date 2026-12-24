@@ -77,11 +77,46 @@ func run(env cli.Env, args []string) int {
 	case "self-update":
 		return runSelfUpdate(env, args[1:])
 	case "rule":
-		if len(args) < 2 {
-			fmt.Fprint(os.Stderr, "HATA: kural metni verilmedi: ctx rule \"kural — gerekce\"\n")
+		out, errOut := env.Out, env.Err
+		if out == nil {
+			out = os.Stdout
+		}
+		if errOut == nil {
+			errOut = os.Stderr
+		}
+		if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
+			fmt.Fprintln(out, `Kullanim: ctx rule "kural — gerekce"`)
+			return 0
+		}
+		rest := args[1:]
+		var text []string
+		for i := 0; i < len(rest); i++ {
+			arg := rest[i]
+			if arg == "--" {
+				text = append(text, rest[i+1:]...)
+				break
+			}
+			// Yalniz `-A` / `--A` bicimi bayrak sayilir; `- önce...` metindir.
+			if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+				dashes := 1
+				if strings.HasPrefix(arg, "--") {
+					dashes = 2
+				}
+				if dashes < len(arg) {
+					c := arg[dashes]
+					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+						fmt.Fprintf(errOut, "HATA: bilinmeyen secenek: %s\n", arg)
+						return 2
+					}
+				}
+			}
+			text = append(text, arg)
+		}
+		if len(text) == 0 {
+			fmt.Fprint(errOut, "HATA: kural metni verilmedi: ctx rule \"kural — gerekce\"\n")
 			return 2
 		}
-		return cli.Rule(env, cli.RuleOptions{Text: strings.Join(args[1:], " ")})
+		return cli.Rule(env, cli.RuleOptions{Text: strings.Join(text, " ")})
 	case "recap":
 		fs := newFlagSet("recap")
 		opts := cli.RecapOptions{}
@@ -153,7 +188,7 @@ func runSearch(env cli.Env, args []string) int {
 		fmt.Fprint(os.Stderr, "HATA: sorgu verilmedi.\n")
 		return 2
 	}
-	opts.Query = rest[0]
+	opts.Query = strings.Join(rest, " ")
 	return cli.Search(env, opts)
 }
 
@@ -244,6 +279,9 @@ func runClose(env cli.Env, args []string) int {
 				i++
 				opts.NoneReason = args[i]
 			}
+		case "-h", "--help":
+			fmt.Fprintln(os.Stdout, "Kullanim: ctx close [--repo YOL] [--layer proje|genel] [--none [GEREKCE]] [--note YOL]... [--check]")
+			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "HATA: bilinmeyen secenek: %s\n", arg)
 			return 2

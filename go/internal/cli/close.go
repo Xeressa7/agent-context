@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -229,7 +231,7 @@ func Close(env Env, opts CloseOptions) int {
 		if len(records) > 0 {
 			last = &records[len(records)-1]
 		}
-		if dirty > 0 && (last == nil || last.Head != head || last.Repo != name) {
+		if dirty > 0 && (last == nil || last.Head != head || last.Repo != name || last.Dirty != dirty) {
 			env.printf("⚠ %s: %d degisik dosya var, bu HEAD icin capture karari YOK.\n"+
 				"  `ctx close --none \"...\"` ya da `ctx close --note <yol>` ile kapat.\n",
 				name, dirty)
@@ -285,17 +287,21 @@ func Close(env Env, opts CloseOptions) int {
 		Dirty:     dirty,
 	}
 	if len(opts.Notes) > 0 {
-		opts.Notes = memoryRelNotes(ctx.MemoryPath, opts.Notes)
+		notes := make([]string, 0, len(opts.Notes))
 		var missing []string
 		for _, n := range opts.Notes {
-			if info, err := os.Stat(filepath.Join(ctx.MemoryPath, filepath.FromSlash(n))); err != nil || info.IsDir() {
+			rel, ok := memoryRelNote(ctx.MemoryPath, n)
+			if !ok {
 				missing = append(missing, n)
+				continue
 			}
+			notes = append(notes, rel)
 		}
 		if len(missing) > 0 {
 			env.printf("HATA: hafizada bulunmayan not(lar): %s\n", strings.Join(missing, ", "))
 			return 2
 		}
+		opts.Notes = notes
 		record.Decision = "captured"
 		record.Notes = opts.Notes
 	} else {
@@ -306,6 +312,23 @@ func Close(env Env, opts CloseOptions) int {
 	}
 
 	staleWarn()
+	var refreshErr error
+	if record.Decision == "captured" {
+		// A new note means the always-loaded map is STALE. Leaving that to a
+		// separate discipline is exactly what this system once got wrong: the
+		// tool with a hook (Claude Code) renders the map live, but Codex and
+		// Cursor read it from the file and would never see the new note.
+		// Refreshing it is part of closing — and it runs BEFORE the record is
+		// written: a refresh edits a consumer's AGENTS.md, which changes the
+		// dirty count the record fingerprints.
+		refreshErr = refreshIndex(env, ctx)
+		if !ctx.Personal {
+			name, head, dirty = workState(repo, filepath.Dir(ctx.ManifestPath), ctx.MemoryPath)
+			record.Repo = name
+			record.Head = head
+			record.Dirty = dirty
+		}
+	}
 	if err := appendRecord(ctx.MemoryPath, record); err != nil {
 		env.errorf("HATA: capture log yazilamadi: %s\n", err)
 		return 2
@@ -314,12 +337,6 @@ func Close(env Env, opts CloseOptions) int {
 	if record.Decision == "captured" {
 		env.printf("✓ capture karari kaydedildi: %d not (%s)\n",
 			len(opts.Notes), strings.Join(opts.Notes, ", "))
-		// A new note means the always-loaded map is STALE. Leaving that to a
-		// separate discipline is exactly what this system once got wrong: the
-		// tool with a hook (Claude Code) renders the map live, but Codex and
-		// Cursor read it from the file and would never see the new note.
-		// Refreshing it is part of closing.
-		refreshIndex(env, ctx)
 	} else {
 		env.printf("✓ capture karari kaydedildi: durable bulgu yok\n")
 	}
@@ -340,24 +357,79 @@ func Close(env Env, opts CloseOptions) int {
 	if line := pendingBacklogLine(ctx.MemoryPath, time.Time{}); line != "" {
 		env.printf("  ⚠ %s\n", line)
 	}
+	if refreshErr != nil {
+		return 1
+	}
 	return 0
 }
 
-// memoryRelNotes accepts a note as the map shows it — `~/.memory/facts/x.md`
-// for the global layer — as well as memory-relative, and records it relative.
-func memoryRelNotes(memory string, notes []string) []string {
-	out := make([]string, len(notes))
-	for i, n := range notes {
-		out[i] = n
-		p := store.ExpandHome(filepath.FromSlash(n))
-		if !filepath.IsAbs(p) {
+// memoryRelNote accepts a note as the map shows it — `~/.memory/facts/x.md`
+// for the global layer — as well as memory-relative, and returns it relative to
+// the memory root with slashes. A note path may never leave the root: a
+// relative `..` escape, a symlink whose resolved target is outside, a
+// directory and a missing file are all rejected.
+func memoryRelNote(memory, note string) (string, bool) {
+	root, err := filepath.Abs(memory)
+	if err != nil {
+		return "", false
+	}
+	p := store.ExpandHome(filepath.FromSlash(note))
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || !insideRoot(rel) {
+		return "", false
+	}
+	// Kökün altındaki HER bileşen symlink olamaz: store.WalkNotes symlink
+	// girdilerini atlar, dolayısıyla böyle bir dosya kayıtlı bir not değildir
+	// (haritada/aramada bulunmaz). Kökün kendisi symlink olabilir — WalkNotes
+	// kökü EvalSymlinks ile çözer — bu yüzden denetim kökün altından başlar.
+	cur := root
+	parts := strings.Split(rel, string(filepath.Separator))
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return "", false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", false
+		}
+		if i < len(parts)-1 {
+			if !info.IsDir() {
+				return "", false
+			}
 			continue
 		}
-		if rel, err := filepath.Rel(memory, p); err == nil && !strings.HasPrefix(rel, "..") {
-			out[i] = filepath.ToSlash(rel)
+		if !info.Mode().IsRegular() {
+			return "", false
 		}
 	}
-	return out
+	// Symlink çözümü de kök içinde kalmalı: içerideki bağ dışarıyı göstermesin.
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	rrel, err := filepath.Rel(resolvedRoot, resolved)
+	if err != nil || !insideRoot(rrel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// insideRoot reports whether a memory-relative path names something inside the
+// root rather than the root itself or a `..` escape.
+func insideRoot(rel string) bool {
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func appendRecord(memory string, record captureRecord) error {
@@ -447,34 +519,82 @@ func jsonValue(value any) (string, error) {
 // A new note makes all of their blocks stale at the same moment, and the repo
 // you happened to run `ctx close` from is not special. Refreshing only the
 // current one is what let two repos sit nine days behind.
-func refreshIndex(env Env, ctx store.Context) {
-	for _, manifestPath := range ConsumerManifests(ctx) {
+func refreshIndex(env Env, ctx store.Context) error {
+	var errs []error
+	report := func(target string, err error) {
+		if err == nil {
+			return
+		}
+		env.printf("! %s · harita tazelenemedi: %s\n", shortTarget(target), err)
+		errs = append(errs, err)
+	}
+	manifests, manifestProblems := consumerManifests(ctx)
+	for _, line := range manifestProblems {
+		env.printf("%s\n", line)
+		errs = append(errs, errors.New(line))
+	}
+	for _, manifestPath := range manifests {
 		other, err := consumerContext(manifestPath)
 		if err != nil {
+			report(manifestPath, err)
 			continue
 		}
 		body, err := IndexBody(other, false)
 		if err != nil {
+			report(manifestPath, err)
 			continue
 		}
 		for _, target := range IndexTargets(other) {
-			raw, err := os.ReadFile(target)
-			if err != nil {
-				if generatedTarget(other, target, err) && writeGenerated(other, target, body) == nil {
+			// A missing target directory is NOT a silent skip: there is nowhere
+			// to write the map, and Close must not report success while the
+			// consumer's map stays stale. Avoid creating the lock directory.
+			if info, err := os.Stat(filepath.Dir(target)); err != nil {
+				report(target, fmt.Errorf("hedef dizin okunamadi: %w", err))
+				continue
+			} else if !info.IsDir() {
+				report(target, fmt.Errorf("hedef dizin degil: %s", filepath.Dir(target)))
+				continue
+			}
+			err := withFlushLock(writeLockDir(target), func() error {
+				raw, err := os.ReadFile(target)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+					// Lstat distinguishes a genuinely missing file from a
+					// dangling symlink (ReadFile also reports ENOENT for that).
+					if info, lerr := os.Lstat(target); lerr == nil {
+						if info.Mode()&os.ModeSymlink != 0 {
+							return fmt.Errorf("hedef symlink okunamadi: %w", err)
+						}
+						return err
+					} else if !errors.Is(lerr, os.ErrNotExist) {
+						return lerr
+					}
+					if !generatedTarget(other, target, err) {
+						return nil // optional target that simply does not exist
+					}
+					if err := writeGenerated(other, target, body); err != nil {
+						return err
+					}
 					env.printf("  ↻ %s · hafiza haritasi uretildi\n", shortTarget(target))
+					return nil
 				}
-				continue
-			}
-			text := string(raw)
-			updated, ok := replaceBlock(text, body)
-			if !ok || updated == text {
-				continue
-			}
-			if os.WriteFile(target, []byte(updated), 0o644) == nil {
+				text := string(raw)
+				updated, ok := replaceBlock(text, body)
+				if !ok || updated == text {
+					return nil
+				}
+				if err := writeFileAtomic(target, []byte(updated)); err != nil {
+					return err
+				}
 				env.printf("  ↻ %s · hafiza haritasi tazelendi\n", shortTarget(target))
-			}
+				return nil
+			})
+			report(target, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func orQuestion(s string) string {

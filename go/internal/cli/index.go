@@ -2,10 +2,15 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/Xeressa7/agent-context/go/internal/core"
 	"github.com/Xeressa7/agent-context/go/internal/store"
@@ -84,34 +89,39 @@ const namesOnlyNote = "\n\n[not: harita yalniz dosya adlarindan ibaret — acikl
 // progressively shorter descriptions, then as file names only.
 // `index_style: adlar` goes straight to the names.
 func IndexBodyBudgeted(ctx store.Context, budget int) (string, error) {
-	if indexNamesOnly(ctx.Data) {
-		body, err := indexBodyLimited(ctx, false, namesOnly)
-		return body + namesOnlyNote, err
+	// Korpus BİR kez okunur: bütçe kademeleri aynı not diliminden üretilir.
+	notes, err := loadNotes(ctx.MemoryPath)
+	if err != nil {
+		if indexNamesOnly(ctx.Data) {
+			return namesOnlyNote, err
+		}
+		return "", err
 	}
-	body, err := IndexBody(ctx, false)
-	if err != nil || budget <= 0 || len([]rune(body)) <= budget {
-		return body, err
+	if indexNamesOnly(ctx.Data) {
+		return indexBodyFrom(ctx, notes, false, namesOnly) + namesOnlyNote, nil
+	}
+	body := indexBodyFrom(ctx, notes, false, descLimit)
+	if budget <= 0 || len([]rune(body)) <= budget {
+		return body, nil
 	}
 	for _, limit := range descLimitSteps[1:] {
-		body, err = indexBodyLimited(ctx, false, limit)
-		if err != nil {
-			return body, err
-		}
+		body = indexBodyFrom(ctx, notes, false, limit)
 		if len([]rune(body)) <= budget {
 			return body + "\n\n[not: harita tavana sigsin diye aciklamalar " +
 				itoa(limit) + " karaktere kisaltildi — tam metin notun kendisindedir]", nil
 		}
 	}
-	body, err = indexBodyLimited(ctx, false, namesOnly)
-	if err != nil {
-		return body, err
-	}
+	body = indexBodyFrom(ctx, notes, false, namesOnly)
 	if len([]rune(body)) > budget {
 		return body + "\n\n[not: harita yalniz dosya adlariyla bile tavani asiyor; " +
 			"korpus bolunmeli — `ctx doctor`]", nil
 	}
 	return body + namesOnlyNote, nil
 }
+
+// loadNotes is store.LoadNotes behind a variable so tests can count corpus
+// reads; production code never replaces it.
+var loadNotes = store.LoadNotes
 
 // indexNamesOnly reports `index_style: adlar` (names-only map, any budget).
 func indexNamesOnly(m store.Manifest) bool {
@@ -129,10 +139,16 @@ func IndexBody(ctx store.Context, all bool) (string, error) {
 }
 
 func indexBodyLimited(ctx store.Context, all bool, limit int) (string, error) {
-	notes, err := store.LoadNotes(ctx.MemoryPath)
+	notes, err := loadNotes(ctx.MemoryPath)
 	if err != nil {
 		return "", err
 	}
+	return indexBodyFrom(ctx, notes, all, limit), nil
+}
+
+// indexBodyFrom renders the map from an already-loaded corpus: every budget
+// tier reuses the same slice instead of re-reading the memory.
+func indexBodyFrom(ctx store.Context, notes []store.Note, all bool, limit int) string {
 	scope := store.RepoScope(ctx.Data)
 	var components []string
 	if !all && indexComponentsOn(ctx.Data) {
@@ -210,7 +226,7 @@ func indexBodyLimited(ctx store.Context, all bool, limit int) (string, error) {
 		lines = append(lines, "", "**"+g+"/**")
 		lines = append(lines, groups[g]...)
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n")
 }
 
 // indexComponentsOn reports whether the map narrows by the repo's components
@@ -244,7 +260,12 @@ func Index(env Env, opts IndexOptions) int {
 	}
 
 	problems := 0
-	for _, manifest := range ConsumerManifests(ctx) {
+	manifests, manifestProblems := consumerManifests(ctx)
+	for _, line := range manifestProblems {
+		env.printf("%s\n", line)
+		problems++
+	}
+	for _, manifest := range manifests {
 		problems += refreshConsumer(env, manifest, opts)
 	}
 	if problems > 0 {
@@ -266,14 +287,32 @@ func Index(env Env, opts IndexOptions) int {
 // The list lives in the memory's own ctx.yaml (`consumers:`), because "who
 // reads me" is a property of the memory.
 func ConsumerManifests(ctx store.Context) []string {
+	manifests, _ := consumerManifests(ctx)
+	return manifests
+}
+
+// consumerManifests is ConsumerManifests plus the stat errors it refused to
+// swallow. A missing consumer manifest is silent (doctor reports dead
+// entries); any other stat failure — permissions and the like — is a problem
+// line `! <manifest>: <err>` that Index/Close must fail on.
+func consumerManifests(ctx store.Context) ([]string, []string) {
 	seen := map[string]bool{}
 	out := []string{}
+	var problems []string
 	add := func(path string) {
 		abs, err := filepath.Abs(path)
 		if err != nil {
+			problems = append(problems, "! "+path+": "+err.Error())
 			return
 		}
-		if info, err := os.Stat(abs); err != nil || info.IsDir() || seen[abs] {
+		info, err := os.Stat(abs)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, "! "+abs+": "+err.Error())
+			}
+			return
+		}
+		if info.IsDir() || seen[abs] {
 			return
 		}
 		seen[abs] = true
@@ -283,12 +322,12 @@ func ConsumerManifests(ctx store.Context) []string {
 		add(ctx.ManifestPath)
 	}
 	if ctx.Personal {
-		return out // a personal memory has no consumer repos
+		return out, problems // a personal memory has no consumer repos
 	}
 	for _, rel := range store.MemoryConfig(ctx.MemoryPath).List("consumers") {
 		add(filepath.Join(ctx.MemoryPath, filepath.FromSlash(rel), store.ManifestName))
 	}
-	return out
+	return out, problems
 }
 
 // consumerContext resolves one consumer's manifest into a full context.
@@ -320,18 +359,39 @@ func shortTarget(path string) string {
 
 // refreshConsumer checks or rewrites one consumer's blocks and returns how many
 // targets were a problem.
+//
+// A corpus read that fails is REPORTED, never swallowed: returning 0 here made
+// `ctx index --check` call a broken memory "guncel".
 func refreshConsumer(env Env, manifestPath string, opts IndexOptions) int {
 	ctx, err := consumerContext(manifestPath)
 	if err != nil {
-		return 0
+		env.printf("✗ %s · %s\n", manifestPath, err)
+		return 1
 	}
 	body, err := IndexBody(ctx, opts.All)
 	if err != nil {
-		return 0
+		env.printf("✗ %s · %s\n", manifestPath, err)
+		return 1
 	}
 
 	problems := 0
 	for _, target := range IndexTargets(ctx) {
+		problems += refreshTarget(env, ctx, target, body, opts)
+	}
+	return problems
+}
+
+// refreshTarget handles one consumer file. The read-modify-write span runs
+// under the directory lock and the replacement lands atomically, so two
+// concurrent refreshes cannot see a half-written block.
+func refreshTarget(env Env, ctx store.Context, target, body string, opts IndexOptions) int {
+	// Hedef dizin yoksa kilit dizinini de yaratmadan "dosya yok" denir.
+	if info, err := os.Stat(filepath.Dir(target)); err != nil || !info.IsDir() {
+		env.printf("✗ %s · dosya yok\n", target)
+		return 1
+	}
+	problems := 0
+	err := withFlushLock(writeLockDir(target), func() error {
 		raw, err := os.ReadFile(target)
 		if err != nil {
 			switch {
@@ -345,11 +405,11 @@ func refreshConsumer(env Env, manifestPath string, opts IndexOptions) int {
 				if err := writeGenerated(ctx, target, body); err != nil {
 					env.printf("✗ %s · yazilamadi: %s\n", target, err)
 					problems++
-					continue
+					return nil
 				}
 				env.printf("✓ %s · uretildi\n", target)
 			}
-			continue
+			return nil
 		}
 		text := string(raw)
 		updated, ok := replaceBlock(text, body)
@@ -364,15 +424,176 @@ func refreshConsumer(env Env, manifestPath string, opts IndexOptions) int {
 			env.printf("⚠ %s · index blogu BAYAT — `ctx index --write`\n", target)
 			problems++
 		default:
-			if err := os.WriteFile(target, []byte(updated), 0o644); err != nil {
+			if err := writeFileAtomic(target, []byte(updated)); err != nil {
 				env.printf("✗ %s · yazilamadi: %s\n", target, err)
 				problems++
-				continue
+				return nil
 			}
 			env.printf("✓ %s · yazildi\n", target)
 		}
+		return nil
+	})
+	if err != nil {
+		env.printf("✗ %s · yazilamadi: %s\n", target, err)
+		problems++
 	}
 	return problems
+}
+
+// resolveWriteTarget follows a symlink target to its real file: the atomic
+// replacement must land on the target's directory so the link itself survives.
+// A broken symlink is an ERROR — silently replacing it with a regular file
+// would destroy the link the user made.
+func resolveWriteTarget(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// writeLockDir is the directory a write to target locks: the real target's
+// directory when target is a symlink.
+func writeLockDir(target string) string {
+	if resolved, err := resolveWriteTarget(target); err == nil {
+		return filepath.Dir(resolved)
+	}
+	return filepath.Dir(target)
+}
+
+var atomicTempSeq atomic.Uint64
+
+// createAtomicTemp creates a private temp file with O_CREATE|O_EXCL and mode
+// 0600: the temp file NEVER carries content with wider permissions. The final
+// target permission is applied to the empty temp BEFORE any bytes are written
+// (see writeFileAtomic).
+func createAtomicTemp(dir string) (*os.File, string, error) {
+	for attempt := 0; attempt < 100; attempt++ {
+		name := filepath.Join(dir, fmt.Sprintf(".ctx-idx-%d-%d-%d",
+			os.Getpid(), time.Now().UnixNano(), atomicTempSeq.Add(1)))
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			if err := f.Chmod(0o600); err != nil {
+				f.Close()
+				os.Remove(name)
+				return nil, "", err
+			}
+			return f, name, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", errors.New("geçici dosya adı üretilemedi")
+}
+
+// readProcStatus is a variable so tests can exercise the no-/proc fallback.
+var readProcStatus = func() ([]byte, error) { return os.ReadFile("/proc/self/status") }
+
+// processUmask reads the process umask from /proc without changing it. The
+// bool is false when /proc is unavailable or the Umask line is unparseable.
+func processUmask() (os.FileMode, bool) {
+	raw, err := readProcStatus()
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "Umask:") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(line, "Umask:"))
+		if n, err := strconv.ParseUint(val, 8, 32); err == nil {
+			return os.FileMode(n), true
+		}
+	}
+	return 0, false
+}
+
+// finalModeForNew is the final permission a NEW target gets: 0666 with the
+// process umask applied when /proc can be read (0644 under umask 022, 0600
+// under 077). Without /proc we do NOT probe a temp file and mistake its mode
+// for a umask (that turned umask 077 into 0066); we fall back to the safest
+// constant, 0600. Windows has no umask bits.
+func finalModeForNew() os.FileMode {
+	if runtime.GOOS == "windows" {
+		return 0o666
+	}
+	if umask, ok := processUmask(); ok {
+		return 0o666 &^ umask
+	}
+	return 0o600
+}
+
+// atomicBeforeRename is a test seam for the new-target permission race; it is
+// nil in production.
+var atomicBeforeRename func(tmp, target string)
+
+// writeFileAtomic writes data through a temp file in the target's directory and
+// renames it into place: readers see the old file or the complete replacement,
+// never a truncated one. A symlink target is followed and its real file
+// replaced (the link is preserved). The existing file's mode is kept; a new
+// file gets finalModeForNew. The temp file is created 0600 and only gets its
+// final mode while still empty, so content is never exposed with wider
+// permissions. If a new target appears while we hold the temp, its current
+// mode is applied before the rename so we never widen the winner's file. It is
+// removed on any failure.
+func writeFileAtomic(path string, data []byte) error {
+	resolved, err := resolveWriteTarget(path)
+	if err != nil {
+		return err
+	}
+	path = resolved
+	existing := false
+	mode := os.FileMode(0)
+	if info, err := os.Stat(path); err == nil {
+		existing = true
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	f, tmp, err := createAtomicTemp(dir)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	perm := finalModeForNew()
+	if existing {
+		perm = mode
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return err
+	}
+	_, werr := f.Write(data)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return err
+	}
+	if atomicBeforeRename != nil {
+		atomicBeforeRename(tmp, path)
+	}
+	if !existing {
+		// The target may have appeared since our first Stat. Match its mode
+		// (the caller already holds the directory lock; no second lock here).
+		if info, err := os.Lstat(path); err == nil {
+			if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return os.Rename(tmp, path)
 }
 
 // generatedTarget reports whether a MISSING target may be produced from
@@ -399,7 +620,7 @@ func writeGenerated(ctx store.Context, target, body string) error {
 		"> Bu dosyayı `ctx index --write` üretir; ELLE DÜZENLEME. Üretilmiş dosyadır,\n" +
 		"> git'te tutulması gerekmez (yerelde yeniden üretilir).\n\n" +
 		indexStart + "\n" + body + "\n" + indexEnd + "\n"
-	return os.WriteFile(target, []byte(text), 0o644)
+	return writeFileAtomic(target, []byte(text))
 }
 
 // IndexTargets resolves context.yaml's index_targets (default AGENTS.md). The

@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -161,7 +163,10 @@ func parseSince(s string) (time.Time, error) {
 // StaleNotes lists notes naming a file with a commit after both `since` and the
 // note's own last change. A zero `since` means "since the note's date".
 func StaleNotes(ctx store.Context, repo string, since time.Time) ([]staleHit, error) {
-	repos := codeRepos(ctx, repo)
+	repos, err := stalenessRepos(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
 	if len(repos) == 0 {
 		return nil, nil
 	}
@@ -190,19 +195,33 @@ func StaleNotes(ctx store.Context, repo string, since time.Time) ([]staleHit, er
 	if len(changed) == 0 {
 		return nil, nil
 	}
-	var files []string // every tracked file key, for resolving references
-	byBase := map[string][]string{}
+	currentKeys := map[string]bool{}
 	for _, r := range repos {
 		for _, f := range strings.Split(git(r.dir, "-c", "core.quotepath=off", "ls-files"), "\n") {
-			if f = strings.TrimSpace(f); f == "" {
-				continue
+			if f = strings.TrimSpace(f); f != "" {
+				currentKeys[strings.ToLower(r.name+"/"+f)] = true
 			}
-			key := strings.ToLower(r.name + "/" + f)
+		}
+	}
+	// A file deleted or renamed after the note is no longer in ls-files; its
+	// old path is only reachable through the change set, as a second stage.
+	historyKeys := map[string]bool{}
+	for key := range changed {
+		historyKeys[key] = true
+	}
+	buildKeys := func(keys map[string]bool) ([]string, map[string][]string) {
+		files := make([]string, 0, len(keys))
+		byBase := map[string][]string{}
+		for key := range keys {
 			files = append(files, key)
 			base := key[strings.LastIndex(key, "/")+1:]
 			byBase[base] = append(byBase[base], key)
 		}
+		sort.Strings(files)
+		return files, byBase
 	}
+	currentFiles, currentByBase := buildKeys(currentKeys)
+	historyFiles, historyByBase := buildKeys(historyKeys)
 
 	scope := store.RepoScope(ctx.Data)
 	var visible []store.Note
@@ -238,7 +257,7 @@ func StaleNotes(ctx store.Context, repo string, since time.Time) ([]staleHit, er
 		var changes []staleChange
 		strong := false
 		for _, ref := range refs {
-			for _, key := range resolveRef(ref, files, byBase, len(distinct)) {
+			for _, key := range resolveRef(ref, currentFiles, currentByBase, historyFiles, historyByBase, len(distinct)) {
 				if seen[key] {
 					continue
 				}
@@ -285,30 +304,55 @@ func StaleNotes(ctx store.Context, repo string, since time.Time) ([]staleHit, er
 // resolveRef maps a note's file reference to tracked files, with recall's
 // precision rules: a path matches by suffix, a bare name only when it is not
 // generic, the note is not a catalog, and exactly one file carries that name.
-func resolveRef(ref string, files []string, byBase map[string][]string, distinct int) []string {
+// The CURRENT (ls-files) set is tried first so a deleted namesake from the
+// history cannot make today's single file ambiguous; only when today's set has
+// no match does the history change set answer (deleted/renamed paths).
+func resolveRef(ref string, currentFiles []string, currentByBase map[string][]string,
+	historyFiles []string, historyByBase map[string][]string, distinct int) []string {
 	if strings.Contains(ref, "/") {
-		var out []string
-		for _, key := range files {
-			if key == ref || strings.HasSuffix(key, "/"+ref) {
-				out = append(out, key)
+		if out := matchPathRef(ref, currentFiles); len(out) > 0 {
+			if len(out) > staleMaxTargets {
+				return nil
 			}
+			return out
 		}
+		out := matchPathRef(ref, historyFiles)
 		if len(out) > staleMaxTargets {
 			return nil
 		}
 		return out
 	}
-	if genericNames[ref] || distinct > recallCatalog || len(byBase[ref]) != 1 {
+	if genericNames[ref] || distinct > recallCatalog {
 		return nil
 	}
-	return byBase[ref]
+	current := currentByBase[ref]
+	if len(current) > 1 {
+		return nil
+	}
+	if len(current) == 1 {
+		return current
+	}
+	if history := historyByBase[ref]; len(history) == 1 {
+		return history
+	}
+	return nil
+}
+
+func matchPathRef(ref string, files []string) []string {
+	var out []string
+	for _, key := range files {
+		if key == ref || strings.HasSuffix(key, "/"+ref) {
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 // codeRepos are the git repositories inside the manifest boundary: the one the
 // command runs in, plus the repositories directly below the boundary (yapit's
 // umbrella holds yapit-server and yapit-client side by side). The memory repo
 // is not code.
-func codeRepos(ctx store.Context, repo string) []codeRepo {
+func codeRepos(ctx store.Context, repo string) ([]codeRepo, error) {
 	boundary := filepath.Dir(ctx.ManifestPath)
 	mem, _ := filepath.Abs(ctx.MemoryPath)
 	seen := map[string]bool{}
@@ -340,14 +384,47 @@ func codeRepos(ctx store.Context, repo string) []codeRepo {
 			}
 		}
 	}
-	return out
+	for _, r := range out {
+		if git(r.dir, "rev-parse", "--git-dir") == "" {
+			return nil, errors.New("git deposu okunamadi: " + r.dir)
+		}
+	}
+	return out, nil
+}
+
+// stalenessRepos are the code repositories a staleness check reads. An empty
+// list means "no code here" only when git exists and neither the repo nor the
+// boundary looks like a git checkout; otherwise the check did not run and
+// silence would read as "nothing stale".
+func stalenessRepos(ctx store.Context, repo string) ([]codeRepo, error) {
+	if _, err := exec.LookPath("git"); err != nil {
+		return nil, errors.New("git bulunamadi — staleness kontrolu yapilamadi")
+	}
+	repos, err := codeRepos(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	if len(repos) > 0 {
+		return repos, nil
+	}
+	boundary := filepath.Dir(ctx.ManifestPath)
+	_, dotGitErr := os.Stat(filepath.Join(boundary, ".git"))
+	if dotGitErr == nil || insideGit(repo) || insideGit(boundary) {
+		return nil, errors.New("kod deposu bulunamadi ama dizin bir git deposu icinde gorunuyor — staleness kontrolu yapilamadi")
+	}
+	return nil, nil
+}
+
+func insideGit(dir string) bool {
+	return dir != "" && git(dir, "rev-parse", "--show-toplevel") != ""
 }
 
 // repoCommits reads one `git log --name-only` since a moment: file key → its
-// commits, newest first. Merges are skipped — their changes are already in the
-// commits they merge.
+// commits, newest first. Merges are listed against their first parent with the
+// merge time (a side-branch commit older than the note still changes the file
+// when it merges), and --no-renames keeps the old path visible as a deletion.
 func repoCommits(r codeRepo, since time.Time) map[string][]codeCommit {
-	raw := git(r.dir, "-c", "core.quotepath=off", "log", "--no-merges",
+	raw := git(r.dir, "-c", "core.quotepath=off", "log", "-m", "--first-parent", "--no-renames",
 		"--since="+strconv.FormatInt(since.Unix(), 10),
 		"--format=%x1e%h%x1f%ct%x1f%s", "--name-only")
 	out := map[string][]codeCommit{}
@@ -485,7 +562,7 @@ func fileDiffTokens(repos []codeRepo, key string, since time.Time) map[string]ma
 			continue
 		}
 		// Pathspecs are case-sensitive even on Windows; the key is lower-cased.
-		raw := git(r.dir, "-c", "core.quotepath=off", "log", "--no-merges",
+		raw := git(r.dir, "-c", "core.quotepath=off", "log", "-m", "--first-parent", "--no-renames",
 			"--since="+strconv.FormatInt(since.Unix(), 10),
 			"--format=%x1e%h", "-p", "--unified=0", "--no-color",
 			"--", ":(icase)"+key[len(prefix):])

@@ -43,20 +43,32 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 	shown := store.TildePath(memory)
 
 	env.printf("[1/4] kisisel hafiza: %s\n", shown)
+	gitignoreWarned := false
 	if _, err := os.Stat(memory); err != nil {
 		if write {
-			if err := scaffoldMemory(memory, opts.Project); err != nil {
+			warningLines, err := scaffoldMemory(memory, opts.Project, true)
+			if err != nil {
 				env.errorf("HATA: hafiza iskeleti kurulamadi: %s\n", err)
 				return 2
 			}
+			for _, line := range warningLines {
+				if strings.Contains(line, ".gitignore symlink") {
+					gitignoreWarned = true
+				}
+				env.printf("   %s\n", line)
+			}
 			// The project README (product, consumers, components) does not
 			// describe a personal memory; a fresh one gets the personal README.
-			if text, err := template("personal/README.md"); err == nil {
-				writeText(filepath.Join(memory, "README.md"), text)
+			if text, err := template("personal/README.md"); err != nil {
+				env.errorf("! README.md sablonu okunamadi: %s\n", err)
+			} else if err := writeTextMode(filepath.Join(memory, "README.md"), text, 0o600); err != nil {
+				env.errorf("! README.md yazilamadi: %s\n", err)
 			}
 			// git init but NO commit — same rule as Init: PII lives here and
 			// the first commit is the user's call.
-			exec.Command("git", "init", "--quiet", memory).Run()
+			if err := exec.Command("git", "init", "--quiet", memory).Run(); err != nil {
+				env.errorf("! git init basarisiz: %s — hafiza reposu elle kurulmali\n", err)
+			}
 		}
 		env.printf("   + iskelet + git init (COMMIT YOK)\n")
 	} else {
@@ -64,7 +76,15 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 		// A half-made memory (e.g. only profil/ written by hand) gets its
 		// missing structure; nothing that exists is touched.
 		for _, line := range completeStructure(memory, write) {
+			if strings.Contains(line, ".gitignore symlink") {
+				gitignoreWarned = true
+			}
 			env.printf("   %s\n", line)
+		}
+	}
+	if write {
+		if err := os.Chmod(memory, 0o700); err != nil {
+			env.errorf("! %s izni ayarlanamadi: %s\n", store.TildePath(memory), err)
 		}
 	}
 	for _, line := range ensureConfigLines(filepath.Join(memory, store.MemoryConfigName),
@@ -80,8 +100,17 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 		}
 		if write {
 			text, err := template("personal/" + profileDir + "/" + file)
-			if err == nil && os.MkdirAll(filepath.Dir(target), 0o755) == nil {
-				writeText(target, text)
+			if err != nil {
+				env.errorf("! %s/%s sablonu okunamadi: %s\n", profileDir, file, err)
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+				env.errorf("! %s dizini olusturulamadi: %s\n", profileDir, err)
+				continue
+			}
+			if err := writeTextMode(target, text, 0o600); err != nil {
+				env.errorf("! %s/%s yazilamadi: %s\n", profileDir, file, err)
+				continue
 			}
 		}
 		env.printf("   + %s/%s\n", profileDir, file)
@@ -90,9 +119,16 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 	for _, line := range installRules(memory, write) {
 		env.printf("   %s\n", line)
 	}
-	if !pendingIgnored(memory) {
+	gitignore := filepath.Join(memory, ".gitignore")
+	if info, err := os.Lstat(gitignore); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if !gitignoreWarned {
+			env.printf("   ! .gitignore symlink — DOKUNULMADI\n")
+		}
+	} else if !pendingIgnored(memory) {
 		if write {
-			appendLine(filepath.Join(memory, ".gitignore"), flushDir+"/")
+			if err := appendLine(gitignore, flushDir+"/"); err != nil {
+				env.printf("   ! .gitignore yazilamadi: %s\n", err)
+			}
 		}
 		env.printf("   + .gitignore: %s/\n", flushDir)
 	}
@@ -106,16 +142,22 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 	}
 
 	env.printf("\n[3/4] oturum kancalari\n")
-	for _, line := range installHooks(write) {
+	hooksReport, hooksFailed := installHooks(write)
+	for _, line := range hooksReport {
 		env.printf("   %s\n", line)
 	}
 
 	env.printf("\n[4/4] kalite kapisi (pre-commit)\n")
-	for _, line := range installQualityGate(memory, write) {
+	gateReport, gateFailed := installQualityGate(memory, write)
+	for _, line := range gateReport {
 		env.printf("   %s\n", line)
 	}
+	installFailed := hooksFailed || gateFailed
 
 	if opts.Dry {
+		if installFailed {
+			return 1
+		}
 		return 0
 	}
 	env.printf("\n")
@@ -124,45 +166,98 @@ func BootstrapGlobal(env Env, opts GlobalBootstrapOptions) int {
 		// CTX_GLOBAL in the environment overrides the config just written.
 		env.printf("⚠ genel katman bu kabukta %s ile cozuluyor (CTX_GLOBAL?) — config yazildi.\n",
 			store.TildePath(store.GlobalMemory()))
+		if installFailed {
+			return 1
+		}
 		return 0
 	}
-	return doctorGlobal(env, g, legacyHomeManifest(memory))
+	code := doctorGlobal(env, g, legacyHomeManifest(memory))
+	if installFailed {
+		return 1
+	}
+	return code
 }
 
 // completeStructure creates the structural files a memory needs and lacks.
 func completeStructure(memory string, write bool) []string {
 	var out []string
+	symlinkDirs := map[string]bool{}
+	for _, d := range []string{"tasks", "sessions"} {
+		if info, err := os.Lstat(filepath.Join(memory, d)); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			symlinkDirs[d] = true
+			out = append(out, "! "+d+"/ symlink — DOKUNULMADI")
+		}
+	}
 	for _, pair := range [][2]string{
 		{"personal/README.md", "README.md"},
 		{"memory/tasks/OPEN.md", filepath.Join("tasks", "OPEN.md")},
 		{"memory/sessions/CURRENT.md", filepath.Join("sessions", "CURRENT.md")},
 	} {
+		if symlinkDirs[filepath.Dir(pair[1])] {
+			continue
+		}
 		target := filepath.Join(memory, pair[1])
-		if _, err := os.Stat(target); err == nil {
+		info, err := os.Lstat(target)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				out = append(out, "! "+filepath.ToSlash(pair[1])+" symlink — DOKUNULMADI")
+			}
+			continue
+		} else if !os.IsNotExist(err) {
+			out = append(out, "! "+filepath.ToSlash(pair[1])+" okunamadi: "+err.Error())
 			continue
 		}
 		if write {
 			text, err := template(pair[0])
-			if err != nil || os.MkdirAll(filepath.Dir(target), 0o755) != nil {
+			if err != nil {
+				out = append(out, "! "+filepath.ToSlash(pair[1])+" sablonu okunamadi: "+err.Error())
 				continue
 			}
-			writeText(target, strings.ReplaceAll(text, "{project}", store.LayerGlobal))
+			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+				out = append(out, "! "+filepath.ToSlash(pair[1])+" dizini olusturulamadi: "+err.Error())
+				continue
+			}
+			if err := writeTextMode(target, strings.ReplaceAll(text, "{project}", store.LayerGlobal), 0o600); err != nil {
+				out = append(out, "! "+filepath.ToSlash(pair[1])+" yazilamadi: "+err.Error())
+				continue
+			}
 		}
 		out = append(out, "+ "+filepath.ToSlash(pair[1]))
 	}
 	for _, d := range memoryFolders {
-		if _, err := os.Stat(filepath.Join(memory, d)); err == nil {
+		info, err := os.Lstat(filepath.Join(memory, d))
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				symlinkDirs[d] = true
+				out = append(out, "! "+d+"/ symlink — DOKUNULMADI")
+			}
+			continue
+		} else if !os.IsNotExist(err) {
+			out = append(out, "! "+d+"/ okunamadi: "+err.Error())
 			continue
 		}
 		if write {
-			os.MkdirAll(filepath.Join(memory, d), 0o755)
-			os.WriteFile(filepath.Join(memory, d, ".gitkeep"), nil, 0o644)
+			if err := os.MkdirAll(filepath.Join(memory, d), 0o700); err != nil {
+				out = append(out, "! "+d+"/ olusturulamadi: "+err.Error())
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(memory, d, ".gitkeep"), nil, 0o600); err != nil {
+				out = append(out, "! "+d+"/.gitkeep yazilamadi: "+err.Error())
+				continue
+			}
 		}
 		out = append(out, "+ "+d+"/")
 	}
-	if _, err := os.Stat(filepath.Join(memory, ".git")); err != nil {
+	if info, err := os.Lstat(filepath.Join(memory, ".gitignore")); err == nil &&
+		info.Mode()&os.ModeSymlink != 0 {
+		out = append(out, "! .gitignore symlink — DOKUNULMADI")
+	}
+	if _, err := os.Lstat(filepath.Join(memory, ".git")); err != nil {
 		if write {
-			exec.Command("git", "init", "--quiet", memory).Run()
+			if err := exec.Command("git", "init", "--quiet", memory).Run(); err != nil {
+				out = append(out, "! git init basarisiz: "+err.Error())
+				return out
+			}
 		}
 		out = append(out, "+ git init (COMMIT YOK)")
 	}

@@ -61,10 +61,23 @@ Yazmadan önce `ctx search "<konu>"` çalıştır. Aynı konuda not varsa
   ölçüldüğü yazılır. Ölçülmemiş şey "varsayım" diye işaretlenir.
 - Not = kural + ölçüm; rapor gömülmez, kanıt gösterilir.
 
+## Nasıl yazılır — kabuktan değil, araçla
+
+Var olan notu yalnız **Edit/Write araçlarıyla** değiştir; `python open(..,'w')`,
+`sed -i`, `cat >` gibi kabuk yazımları KULLANMA. Aynı `.memory` ağacında başka
+oturum da yazıyor: araç "okuduktan sonra dosya değişti" diye yazmayı reddeder,
+kabuk reddetmez ve öbür oturumun commit'lenmemiş düzeltmesini sessizce ezer
+(2026-10-28 `route-golgeleme`: bir ajanın kabukla baştan yazımı diğer oturumun
+düzeltmesini sildi; commit'lenmemiş çakışmayı hiçbir git kapısı göremez).
+Baştan yazım gerekiyorsa: oku → hemen Write → `git diff` ile yalnız kendi
+değişikliğini doğrula. Commit yalnız kendi yollarınla (`git add <yol>`), `-A` değil.
+
 ## Neler nota GİRMEZ
 
 - İş durumu (`tasks/OPEN.md`) ve oturum devamı (`sessions/CURRENT.md`) —
-  bunlar durum dosyasıdır, durable memory değil.
+  bunlar durum dosyasıdır, durable memory değil. Durum dosyasındaki ürün
+  sahibi kararı bir nota wiki-bağ verir (ctx `decision_markers` kapısı);
+  CURRENT.md en çok 2 tur tutar (`current_max_tours`).
 - Secret/PII: değer değil varlık yazılır ("... ADMIN_SECRET ister; değer bu
   reponun dışında yaşar"). Gerçek isim yerine "örnek mal sahibi".
 - Kapanan iş: dosya + `OPEN.md` satırı SİLİNİR, `✅`/`[x]` bırakılmaz.

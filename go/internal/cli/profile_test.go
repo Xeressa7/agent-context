@@ -249,6 +249,178 @@ func TestRuleAppendsOnceAndRefreshesCodex(t *testing.T) {
 	}
 }
 
+func TestRuleRejectsManagementMarkers(t *testing.T) {
+	home, mem := profileHome(t)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	rules := filepath.Join(mem, "profil", "Kurallar.md")
+	before := readFile(t, rules)
+	for _, text := range []string{
+		"<!-- yorum -->",
+		"a " + rulesStart + " b",
+		"x --> y",
+		"<!--",
+	} {
+		env, out, _ := testEnv()
+		if code := Rule(env, RuleOptions{Text: text}); code != 2 {
+			t.Errorf("%q: exit = %d, 2 olmali: %s", text, code, out.String())
+		}
+		if !strings.Contains(out.String(), "yonetim isareti iceremez") {
+			t.Errorf("%q: hata mesaji: %q", text, out.String())
+		}
+		if got := readFile(t, rules); got != before {
+			t.Errorf("%q: kural dosyasi degismemeli:\\n%s", text, got)
+		}
+	}
+}
+
+func TestRuleDuplicateRefreshesCodex(t *testing.T) {
+	home, _ := profileHome(t)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	codex := filepath.Join(home, ".codex", "AGENTS.md")
+	writeFile(t, codex, "# codex\n")
+	env, out, _ := testEnv()
+	if code := Rule(env, RuleOptions{Text: "Talimatsiz commit yok — kullanici karar verir."}); code != 0 {
+		t.Fatalf("exit = %d: %s", code, out.String())
+	}
+	if got := readFile(t, codex); !strings.Contains(got, "Talimatsiz commit yok") {
+		t.Errorf("kural zaten var olsa da Codex kopyasi tazelenmeli:\\n%s", got)
+	}
+}
+
+func TestUpsertBlockFindsEndAfterStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "AGENTS.md")
+	old := "erken " + rulesEnd + "\n" + rulesStart + "\nonce\n" + rulesEnd + "\nson\n"
+	writeFile(t, path, old)
+	block := rulesStart + "\nyeni\n" + rulesEnd
+	status, err := upsertBlock(path, block, true)
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if status != "~" {
+		t.Errorf("status = %q, ~ olmali", status)
+	}
+	want := "erken " + rulesEnd + "\n" + block + "\nson\n"
+	if got := readFile(t, path); got != want {
+		t.Errorf("sadece start sonrasi blok degismeli:\\ngot:\\n%s\\nwant:\\n%s", got, want)
+	}
+}
+
+func TestUpsertBlockMissingEndIsSafe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "AGENTS.md")
+	old := "once\n" + rulesStart + "\nbozuk\n"
+	writeFile(t, path, old)
+	block := rulesStart + "\nyeni\n" + rulesEnd
+	if _, err := upsertBlock(path, block, true); err == nil {
+		t.Error("kapanis isareti yoksa hata beklenir")
+	}
+	if got := readFile(t, path); got != old {
+		t.Errorf("bozuk dosya degistirilmemeli:\\n%s", got)
+	}
+}
+
+func TestUpsertBlockRejectsNestedAndDuplicateMarkers(t *testing.T) {
+	for _, tc := range []struct{ name, old string }{
+		{"ic ice", "once\n" + rulesStart + "\nkullanici\n" + rulesStart + "\nic\n" + rulesEnd + "\nson\n"},
+		{"iki blok", rulesStart + "\na\n" + rulesEnd + "\nara\n" + rulesStart + "\nb\n" + rulesEnd + "\n"},
+		{"artik kapanis", rulesStart + "\na\n" + rulesEnd + "\n" + rulesEnd + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "AGENTS.md")
+			writeFile(t, path, tc.old)
+			block := rulesStart + "\nyeni\n" + rulesEnd
+			if _, err := upsertBlock(path, block, true); err == nil {
+				t.Error("bozuk isaretli dosya hata dondurmeli")
+			}
+			if got := readFile(t, path); got != tc.old {
+				t.Errorf("dosya bayt bayt korunmali:\ngot:\n%s\nwant:\n%s", got, tc.old)
+			}
+		})
+	}
+}
+
+func TestRuleNestedMarkersExit2(t *testing.T) {
+	home, _ := profileHome(t)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	codex := filepath.Join(home, ".codex", "AGENTS.md")
+	before := rulesStart + "\na\n" + rulesStart + "\nb\n" + rulesEnd + "\n"
+	writeFile(t, codex, before)
+	env, out, _ := testEnv()
+	if code := Rule(env, RuleOptions{Text: "ic ice isaretli kural"}); code != 2 {
+		t.Fatalf("ic ice isaretli dosyada exit 2 olmali, got %d: %s", code, out.String())
+	}
+	if got := readFile(t, codex); got != before {
+		t.Errorf("bozuk codex dosyasi degismemeli:\n%s", got)
+	}
+	if !strings.Contains(out.String(), "!") {
+		t.Errorf("uyari satiri basilmali: %q", out.String())
+	}
+}
+
+// Codex AGENTS.md işaretleri bozuksa kaynak Kurallar.md hiç yazılmamalı:
+// komut çıkış 2 dönerken kaynağa eklenmiş kural kısmi başarı olurdu.
+func TestRuleCodexMarkupErrorLeavesSourceUntouched(t *testing.T) {
+	home, mem := profileHome(t)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	codex := filepath.Join(home, ".codex", "AGENTS.md")
+	writeFile(t, codex, rulesStart+"\na\n"+rulesStart+"\nb\n"+rulesEnd+"\n")
+	rules := filepath.Join(mem, "profil", "Kurallar.md")
+	before := readFile(t, rules)
+	env, out, _ := testEnv()
+	if code := Rule(env, RuleOptions{Text: "yeni kural kaynaga yazilmamali"}); code != 2 {
+		t.Fatalf("ic ice isaretli codex dosyasinda exit 2 olmali, got %d: %s", code, out.String())
+	}
+	if got := readFile(t, rules); got != before {
+		t.Errorf("kaynak Kurallar.md degismemeli:\ngot:\n%s\nwant:\n%s", got, before)
+	}
+}
+
+func TestRuleCodexStatErrorWarns(t *testing.T) {
+	if isWindows() {
+		t.Skip("symlink loop POSIX")
+	}
+	home, mem := profileHome(t)
+	loop := filepath.Join(home, "codex-loop")
+	if err := os.Symlink("codex-loop", loop); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	t.Setenv("CODEX_HOME", loop)
+	env, out, _ := testEnv()
+	if code := Rule(env, RuleOptions{Text: "stat hata kurali"}); code != 0 && code != 1 {
+		t.Fatalf("stat hatasi exit 0/1 olmali, got %d: %s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "!") || !strings.Contains(out.String(), "AGENTS.md") {
+		t.Errorf("erisilemeyen codex yolu uyarilmali: %q", out.String())
+	}
+	report := strings.Join(installRules(mem, false), "\n")
+	if !strings.Contains(report, "!") || !strings.Contains(report, "AGENTS.md") {
+		t.Errorf("installRules erisilemeyen codex yolunu raporlamali: %q", report)
+	}
+}
+
+func TestRuleCodexCopyErrorWarns(t *testing.T) {
+	home, mem := profileHome(t)
+	codexHome := filepath.Join(home, ".codex")
+	t.Setenv("CODEX_HOME", codexHome)
+	if err := os.MkdirAll(filepath.Join(codexHome, "AGENTS.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env, out, _ := testEnv()
+	if code := Rule(env, RuleOptions{Text: "yeni kural denemesi"}); code != 0 {
+		t.Fatalf("exit = %d: %s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "!") || !strings.Contains(out.String(), "codex") {
+		t.Errorf("codex kopya hatasi uyarisi basilmali: %q", out.String())
+	}
+	if got := readFile(t, filepath.Join(mem, "profil", "Kurallar.md")); !strings.Contains(got, "yeni kural denemesi") {
+		t.Errorf("kaynak kural eklenmeli:\\n%s", got)
+	}
+
+	report := strings.Join(installRules(mem, false), "\n")
+	if !strings.Contains(report, "!") || !strings.Contains(report, "AGENTS.md") {
+		t.Errorf("installRules codex hatasini raporlamali: %q", report)
+	}
+}
+
 func TestHandoffCardWrittenMechanically(t *testing.T) {
 	home, mem := profileHome(t)
 	proj := globalProject(t, home, "")

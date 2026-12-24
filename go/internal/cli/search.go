@@ -43,6 +43,10 @@ type searchHit struct {
 // word did not appear literally. Ranking still rewards full coverage, so AND's
 // ordering quality survives without its silent eliminations.
 func Search(env Env, opts SearchOptions) int {
+	if opts.Top < 0 {
+		env.printf("HATA: --top negatif olamaz: %d\n", opts.Top)
+		return 2
+	}
 	var layers []store.Context
 	hintPersonal := false
 	if opts.Layer != "" {
@@ -156,6 +160,9 @@ func searchLayer(ctx store.Context, opts SearchOptions, words []string, phrase s
 }
 
 func printHits(env Env, hits []searchHit, prefix string, top, words int) {
+	if top < 0 {
+		top = 0
+	}
 	shown := hits
 	if len(shown) > top {
 		shown = shown[:top]

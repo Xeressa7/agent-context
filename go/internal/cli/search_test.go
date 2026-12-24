@@ -128,6 +128,24 @@ func TestSearchTurkishNaturalQuery(t *testing.T) {
 	}
 }
 
+func TestSearchNegativeTopErrors(t *testing.T) {
+	env, out, _ := testEnv()
+	repo := searchArea(t, searchManifest)
+	if code := Search(env, SearchOptions{Repo: repo, Query: "billing", Top: -1}); code != 2 {
+		t.Fatalf("negatif --top exit = %d, 2 olmali:\\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "HATA") || !strings.Contains(strings.ToLower(out.String()), "top") {
+		t.Errorf("top hatasi basilmali: %q", out.String())
+	}
+	// Hata hafiza yuklemeden once: manifestsiz repo da olsa top sikayeti gelmeli.
+	env2, out2, _ := testEnv()
+	if code := Search(env2, SearchOptions{Repo: t.TempDir(), Query: "x", Top: -1}); code != 2 {
+		t.Errorf("erken top hatasi exit = %d, 2 olmali", code)
+	} else if !strings.Contains(strings.ToLower(out2.String()), "top") {
+		t.Errorf("top hatasi manifest hatasindan once gelmeli: %q", out2.String())
+	}
+}
+
 func TestSearchErrors(t *testing.T) {
 	env, out, _ := testEnv()
 	if code := Search(env, SearchOptions{Repo: t.TempDir(), Query: "x", Top: 8}); code != 2 {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
 // gitAt runs git with a fixed author/committer date: staleness is a comparison
@@ -139,6 +141,165 @@ func TestStaleCommonSymbolIsWeak(t *testing.T) {
 	out := runStale(t, StaleOptions{Repo: root, All: true})
 	if !strings.Contains(out, "guclu bayat aday yok") {
 		t.Errorf("ortak sembol güçlü saymamalı:\n%s", out)
+	}
+}
+
+// Nottan sonra silinen ya da yeniden adlandırılan dosya güncel ls-files'ta
+// yoktur; katman 1 yine de eski yolu çözer.
+func TestStaleDeletedAndRenamedFileAfterNote(t *testing.T) {
+	t.Run("silindi", func(t *testing.T) {
+		root, code, mem, t0 := staleArea(t)
+		writeFile(t, filepath.Join(code, "app", "silinen.py"), "y = 1\n")
+		commitCode(t, code, t0.Add(-30*time.Minute), "silinen eklendi")
+		recallNote(t, mem, "facts/silinen.md", "## Geçerli\n\n`app/silinen.py` kullanılır.")
+		gitOK(t, mem, "add", "-A")
+		gitAt(t, mem, t0.Add(30*time.Minute), "commit", "-qm", "silinen notu")
+		gitOK(t, code, "rm", "-q", "app/silinen.py")
+		commitCode(t, code, t0.Add(time.Hour), "silinen silindi")
+
+		out := runStale(t, StaleOptions{Repo: root, All: true, Weak: true})
+		for _, want := range []string{"facts/silinen.md", "srv/app/silinen.py", "silinen silindi"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("çıktı %q içermiyor:\n%s", want, out)
+			}
+		}
+	})
+	t.Run("yeniden adlandirildi", func(t *testing.T) {
+		root, code, mem, t0 := staleArea(t)
+		writeFile(t, filepath.Join(code, "app", "eski_ad.py"), "y = 1\n")
+		commitCode(t, code, t0.Add(-30*time.Minute), "eski_ad eklendi")
+		recallNote(t, mem, "facts/rename.md", "## Geçerli\n\n`app/eski_ad.py` kullanılır.")
+		gitOK(t, mem, "add", "-A")
+		gitAt(t, mem, t0.Add(30*time.Minute), "commit", "-qm", "rename notu")
+		gitOK(t, code, "mv", "app/eski_ad.py", "app/yeni_ad.py")
+		commitCode(t, code, t0.Add(time.Hour), "eski_ad yeniden adlandirildi")
+
+		out := runStale(t, StaleOptions{Repo: root, All: true, Weak: true})
+		for _, want := range []string{"facts/rename.md", "srv/app/eski_ad.py", "eski_ad yeniden adlandirildi"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("çıktı %q içermiyor:\n%s", want, out)
+			}
+		}
+	})
+}
+
+// Yan dalda nottan ESKİ olan commit nottan sonra merge edilirse değişiklik
+// görünür: tarih merge zamanı, dosya merge commit'inin diff'inden gelir.
+func TestStaleMergeCommitAfterNote(t *testing.T) {
+	root, code, _, t0 := staleArea(t)
+	br := gitOK(t, code, "rev-parse", "--abbrev-ref", "HEAD")
+	gitOK(t, code, "checkout", "-q", "-b", "yan")
+	writeFile(t, filepath.Join(code, "app", "kesif.py"), "def yeni_fonk():\n    return 2\n")
+	commitCode(t, code, t0.Add(-30*time.Minute), "yan dal degisikligi")
+	gitOK(t, code, "checkout", "-q", br)
+	mergeAt := t0.Add(time.Hour)
+	gitAt(t, code, mergeAt, "merge", "--no-ff", "-q", "yan", "-m", "yan dal birlesti")
+
+	out := runStale(t, StaleOptions{Repo: root, All: true})
+	for _, want := range []string{"facts/kesif.md", "srv/app/kesif.py", "yan dal birlesti",
+		mergeAt.Format("2006-01-02 15:04")} {
+		if !strings.Contains(out, want) {
+			t.Errorf("çıktı %q içermiyor:\n%s", want, out)
+		}
+	}
+}
+
+// Güncel ls-files'ta tek `x.go` varsa, geçmişte silinmiş `other/x.go`
+// birleşim kümesinde çakışıp adayı gizlememeli.
+func TestStaleCurrentFileWinsOverDeletedNamesake(t *testing.T) {
+	root, code, mem, t0 := staleArea(t)
+	writeFile(t, filepath.Join(code, "other", "x.go"), "package x\n")
+	writeFile(t, filepath.Join(code, "app", "x.go"), "package x\n")
+	commitCode(t, code, t0.Add(-30*time.Minute), "x eklendi")
+	recallNote(t, mem, "facts/x.md", "## Geçerli\n\n`x.go` sabiti.")
+	gitOK(t, mem, "add", "-A")
+	gitAt(t, mem, t0.Add(30*time.Minute), "commit", "-qm", "x notu")
+	gitOK(t, code, "rm", "-q", "other/x.go")
+	writeFile(t, filepath.Join(code, "app", "x.go"), "package x\n\nvar y = 2\n")
+	commitCode(t, code, t0.Add(time.Hour), "x degisti, other silindi")
+
+	out := runStale(t, StaleOptions{Repo: root, All: true, Weak: true})
+	if !strings.Contains(out, "facts/x.md") || !strings.Contains(out, "srv/app/x.go") {
+		t.Errorf("güncel x.go çözülmeli:\n%s", out)
+	}
+	if strings.Contains(out, "srv/other/x.go") {
+		t.Errorf("silinmiş other/x.go aday gösterilmemeli:\n%s", out)
+	}
+}
+
+// Bozuk .git girdisi olan aday sessizce "aday yok" olmamalı: HATA + çıkış 2.
+func TestStaleBrokenGitDirIsError(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "context.yaml"),
+		"version: 1\nproject: p\nmemory_path: ./.memory\nrole: current\n")
+	writeFile(t, filepath.Join(root, ".memory", "README.md"), "# h\n")
+	writeFile(t, filepath.Join(root, "bozuk", ".git"), "gitdir: /yok\n")
+	writeFile(t, filepath.Join(root, "bozuk", "x.go"), "package x\n")
+
+	env, out, _ := testEnv()
+	if code := Stale(env, StaleOptions{Repo: root, NoLost: true}); code != 2 {
+		t.Fatalf("bozuk .git ile stale exit = %d, 2 olmali: %s", code, out.String())
+	}
+	if got := out.String(); !strings.Contains(got, "HATA:") || !strings.Contains(got, "git deposu okunamadi") {
+		t.Errorf("bozuk depo net hata basmali:\n%s", got)
+	}
+	ctx, err := store.LoadContext(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LostSymbols(ctx, root); err == nil || !strings.Contains(err.Error(), "git deposu okunamadi") {
+		t.Errorf("LostSymbols da hata yaymali, err = %v", err)
+	}
+}
+
+// bareArea: manifest + memory, hiç kod deposu yok.
+func bareArea(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "context.yaml"),
+		"version: 1\nproject: p\nmemory_path: ./.memory\nrole: current\n")
+	writeFile(t, filepath.Join(root, ".memory", "README.md"), "# h\n")
+	return root
+}
+
+// Gerçekten kod deposu olmayan düz dizinde sessiz "aday yok" korunur.
+func TestStalePlainDirHasNoCandidates(t *testing.T) {
+	root := bareArea(t)
+	out := runStale(t, StaleOptions{Repo: root})
+	if !strings.Contains(out, "bayat aday yok") || !strings.Contains(out, "kayip sembol adayi yok") {
+		t.Errorf("düz dizin boş rapor vermeli:\n%s", out)
+	}
+}
+
+// Git yokken kontrol yapılamadığı saklanmaz: net HATA ve çıkış 2.
+func TestStaleMissingGitIsError(t *testing.T) {
+	root, _, _, _ := staleArea(t)
+	t.Setenv("PATH", t.TempDir()) // git yok
+	env, out, _ := testEnv()
+	if code := Stale(env, StaleOptions{Repo: root, All: true}); code != 2 {
+		t.Fatalf("git yokken stale exit = %d, 2 olmali: %s", code, out.String())
+	}
+	if got := out.String(); !strings.Contains(got, "HATA:") || !strings.Contains(got, "git bulunamadi") {
+		t.Errorf("git yokken net hata basilmali:\n%s", got)
+	}
+}
+
+// Dizin bir git deposu içinde ama sınır içinde kod deposu yok: sessiz
+// "aday yok" yerine kontrol yapılamadı hatası.
+func TestStaleInsideGitButNoCodeRepoIsError(t *testing.T) {
+	outer := t.TempDir()
+	gitOK(t, outer, "init", "--quiet")
+	root := filepath.Join(outer, "proj")
+	writeFile(t, filepath.Join(root, "context.yaml"),
+		"version: 1\nproject: p\nmemory_path: ./.memory\nrole: current\n")
+	writeFile(t, filepath.Join(root, ".memory", "README.md"), "# h\n")
+
+	env, out, _ := testEnv()
+	if code := Stale(env, StaleOptions{Repo: root, NoLost: true}); code != 2 {
+		t.Fatalf("kod deposu bulunamazken stale exit = %d, 2 olmali: %s", code, out.String())
+	}
+	if got := out.String(); !strings.Contains(got, "HATA:") {
+		t.Errorf("net hata basilmali:\n%s", got)
 	}
 }
 
