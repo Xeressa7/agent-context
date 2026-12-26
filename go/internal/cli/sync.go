@@ -21,6 +21,8 @@ const (
 	// sessionStartWait is how long a session start waits for fresh notes; the
 	// sync goes on in the background after it.
 	sessionStartWait = 5 * time.Second
+	// slowPause is how long session starts skip waiting after a timeout.
+	slowPause = 5 * time.Minute
 	// noteDelay lets a burst of note edits end in one sync.
 	noteDelay = 3 * time.Second
 )
@@ -29,6 +31,8 @@ const (
 type SyncOptions struct {
 	Quiet bool
 	Delay time.Duration
+	// AllowDeletions confirms deletions that were held back.
+	AllowDeletions bool
 }
 
 func syncerOptions(memory string) syncer.Options {
@@ -36,6 +40,13 @@ func syncerOptions(memory string) syncer.Options {
 		Overwrites: func(before, after []byte) bool {
 			return len(overwrittenTours(string(before), string(after))) > 0
 		}}
+}
+
+// runSync also corrects this machine's links when a project folder was renamed.
+func runSync(so syncer.Options) (syncer.Status, error) {
+	status, err := syncer.Run(so)
+	brain.RepointAll(so.Dir, defaultMemoryDir)
+	return status, err
 }
 
 // Sync brings the shared memory and its remote to the same state.
@@ -51,7 +62,8 @@ func Sync(env Env, opts SyncOptions) int {
 	time.Sleep(opts.Delay)
 	so := syncerOptions(memory)
 	so.Wait = 30 * time.Second
-	status, err := syncer.Run(so)
+	so.AllowDeletions = opts.AllowDeletions
+	status, err := runSync(so)
 	if opts.Quiet {
 		return 0 // the outcome is recorded; the health check and hooks show it
 	}
@@ -82,7 +94,7 @@ var maybeUpdate = update.Maybe
 // Tick is the periodic background run.
 func Tick() int {
 	if memory := store.GlobalMemory(); memory != "" && !syncOff() {
-		_, _ = syncer.Run(syncerOptions(memory)) // no waiting: a running sync does the work
+		_, _ = runSync(syncerOptions(memory)) // no waiting: a running sync does the work
 	}
 	maybeUpdate(context.Background())
 	return 0
@@ -90,43 +102,18 @@ func Tick() int {
 
 func syncOff() bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(syncEnv)), "off") }
 
-// memoryScanner is the existing secret/PII sweep applied to one file. Personal
-// data is searched where notes and state files live; the folders a memory
-// declares as "not notes" (the user's own profile) are checked for secrets only.
+// memoryScanner is the gate: the same detectors validation uses, on one file.
 func memoryScanner(memory string) syncer.ScanFunc {
-	type rules struct {
-		patterns []piiPattern
-		skip     map[string]bool
-	}
-	cache := map[string]rules{}
-	return func(path string, data []byte) []string {
+	rules := fileRules(memory)
+	return func(path string, data []byte) []syncer.Reason {
 		root := syncer.MemoryRoot(path)
-		r, ok := cache[root]
-		if !ok {
-			config := store.MemoryConfig(filepath.Join(memory, filepath.FromSlash(root)))
-			r = rules{patterns: piiPatterns(config.List("pii_profiles")), skip: map[string]bool{}}
-			for _, d := range config.List("skip_dirs") {
-				r.skip[strings.Trim(d, "/")] = true
+		var out []syncer.Reason
+		for _, h := range rules(root, strings.TrimPrefix(strings.TrimPrefix(path, root), brain.ConflictsDir+"/"), data) {
+			kind := syncer.KindSecret
+			if h.personal {
+				kind = syncer.KindPersonal
 			}
-			cache[root] = r
-		}
-		text := string(data)
-		if strings.ContainsRune(text, 0) {
-			return nil
-		}
-		var out []string
-		if m := secretPattern.FindStringSubmatch(text); m != nil {
-			out = append(out, "deger atanmis gizli anahtar gorunumu: "+m[1])
-		}
-		rel := strings.TrimPrefix(strings.TrimPrefix(path, root), brain.ConflictsDir+"/")
-		top, _, nested := strings.Cut(rel, "/")
-		ext := strings.ToLower(filepath.Ext(rel))
-		if nested && !r.skip[top] && (ext == ".md" || ext == ".jsonl") {
-			for _, p := range r.patterns {
-				if p.match(text) {
-					out = append(out, "olasi PII: "+p.name)
-				}
-			}
+			out = append(out, syncer.Reason{Kind: kind, Text: h.rule})
 		}
 		return out
 	}
@@ -150,42 +137,58 @@ func requestSync(delay time.Duration) {
 }
 
 // syncNow starts a detached sync and waits for it, but not longer than wait.
+// After a wait that led nowhere the next session starts do not wait at all.
 func syncNow(wait time.Duration) {
-	if canSync() {
-		launchSync(0, wait)
+	if !canSync() {
+		return
+	}
+	slow := filepath.Join(brain.Physical(store.GlobalMemory()), ".git", "ctx-sync-slow")
+	if info, err := os.Stat(slow); err == nil {
+		if age := time.Since(info.ModTime()); age >= 0 && age < slowPause {
+			launchSync(0, 0)
+			return
+		}
+	}
+	if launchSync(0, wait) {
+		_ = os.Remove(slow)
+	} else {
+		_ = os.WriteFile(slow, nil, 0o600)
 	}
 }
 
-// launchSync is a variable so tests can observe triggers without a process.
-var launchSync = func(delay, wait time.Duration) {
+// launchSync reports whether the sync ended within wait. It is a variable so
+// tests can observe triggers without a process.
+var launchSync = func(delay, wait time.Duration) (finished bool) {
 	exe, err := os.Executable()
 	if err != nil {
-		return
+		return true
 	}
 	name := strings.ToLower(filepath.Base(exe))
 	if !strings.HasPrefix(name, "ctx") || strings.Contains(name, ".test") {
-		return // embedded in another program: never start that one again
+		return true // embedded in another program: never start that one again
 	}
 	if _, err := os.Stat(exe); err != nil { // replaced by an update meanwhile
 		if exe = update.LiveInstalled(); exe == "" {
-			return
+			return true
 		}
 	}
 	cmd := exec.Command(exe, "sync", "--quiet", "--delay", delay.String())
 	cmd.Dir = filepath.Dir(exe) // do not hold the project folder open
 	detach(cmd)
 	if cmd.Start() != nil {
-		return
+		return true
 	}
 	if wait <= 0 {
 		_ = cmd.Process.Release()
-		return
+		return true
 	}
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
 	select {
 	case <-done:
+		return true
 	case <-time.After(wait):
+		return false
 	}
 }
 

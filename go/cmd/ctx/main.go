@@ -37,6 +37,7 @@ Kullanim:
   ctx recap [--repo YOL]      (devam sorusu: proje durumu + kisisel kimlik paketi)
   ctx sync                    (ortak hafizayi diger bilgisayarlarla esitle; normalde arka planda kendisi kosar)
   ctx project [--name AD]     (bu git projesine ortak hafizada klasor ac)
+  ctx project add-remote ADRES...  (baska bir depoyu ayni projeye bagla)
   ctx schedule install|remove [--dry-run]  (iki dakikada bir arka plan esitlemesi)
   ctx rule "kural — gerekce"  (kisisel kurala ekle; ~/.claude/CLAUDE.md importuyla her oturumda)
 
@@ -88,6 +89,7 @@ func run(env cli.Env, args []string) int {
 		opts := cli.SyncOptions{}
 		fs.BoolVar(&opts.Quiet, "quiet", false, "hicbir sey yazma (kancalar)")
 		fs.DurationVar(&opts.Delay, "delay", 0, "baslamadan once bekle")
+		fs.BoolVar(&opts.AllowDeletions, "allow-deletions", false, "tutulan toplu silmeleri onayla")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
@@ -99,10 +101,26 @@ func run(env cli.Env, args []string) int {
 		opts := cli.ProjectOptions{}
 		fs.StringVar(&opts.Repo, "repo", "", "projenin dizini")
 		fs.StringVar(&opts.Name, "name", "", "gorunen ad (varsayilan: depo adi)")
-		if err := fs.Parse(args[1:]); err != nil {
+		flags, rest := reorder(fs, args[1:])
+		if err := fs.Parse(flags); err != nil {
+			return 2
+		}
+		if len(rest) > 1 && rest[0] == "add-remote" {
+			return cli.ProjectAddRemote(env, opts, rest[1:])
+		}
+		if len(rest) > 0 {
+			fmt.Fprintln(os.Stderr, "Kullanim: ctx project [--name AD] | ctx project add-remote <adres>...")
 			return 2
 		}
 		return cli.ProjectCreate(env, opts)
+	case "scan-history": // used by scripts/import_memory.py
+		fs := newFlagSet("scan-history")
+		opts := cli.ScanOptions{}
+		fs.StringVar(&opts.Memory, "memory", "", "taranacak hafiza deposu")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		return cli.ScanHistory(env, opts)
 	case "schedule":
 		fs := newFlagSet("schedule")
 		opts := cli.ScheduleOptions{}

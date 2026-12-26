@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -46,17 +45,11 @@ func NormalizeRemote(raw string) string {
 	return host + "/" + path
 }
 
-// recordable drops remotes that address one machine rather than a hosting
-// service; they match locally but must not enter the shared repository.
-func recordable(remotes []string) []string {
-	var out []string
-	for _, r := range remotes {
-		host, _, _ := strings.Cut(r, "/")
-		if net.ParseIP(host) == nil && strings.Contains(host, ".") && !strings.HasSuffix(host, ".local") {
-			out = append(out, r)
-		}
-	}
-	return out
+// shareable reports whether a remote means the same thing on every computer.
+// An address names one machine and must not enter the shared repository.
+func shareable(remote string) bool {
+	host, _, _ := strings.Cut(remote, "/")
+	return net.ParseIP(host) == nil && strings.Contains(host, ".") && !strings.HasSuffix(host, ".local")
 }
 
 // gitDirOf returns the git directory for a checkout root, or "" when dir is
@@ -101,52 +94,36 @@ func commonGitDir(gitDir string) string {
 	return common
 }
 
-// remoteMap reads a checkout's remotes, name to normalized URL. The config is
+// Origin is a checkout's identity: its normalized `origin` remote, or "" when
+// it has none that other computers would recognise. Other remotes (an upstream,
+// a colleague's fork) say nothing about whose project this is. The config is
 // read directly: this runs several times in every hook, and a git process
 // costs tens of milliseconds on Windows.
-func remoteMap(dir string) map[string]string {
-	out := map[string]string{}
+func Origin(dir string) string {
 	gitDir := gitDirOf(dir)
 	if gitDir == "" {
-		return out
+		return ""
 	}
 	raw, err := os.ReadFile(filepath.Join(commonGitDir(gitDir), "config"))
 	if err != nil {
-		return out
+		return ""
 	}
-	name := ""
+	inOrigin := false
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") {
-			name = ""
-			if rest, ok := strings.CutPrefix(line, `[remote "`); ok {
-				name, _, _ = strings.Cut(rest, `"`)
-			}
+			inOrigin = strings.HasPrefix(line, `[remote "origin"]`)
 			continue
 		}
 		key, value, ok := strings.Cut(line, "=")
-		if name == "" || !ok || strings.ToLower(strings.TrimSpace(key)) != "url" {
-			continue
-		}
-		if r := NormalizeRemote(strings.Trim(strings.TrimSpace(value), `"`)); r != "" {
-			out[name] = r
-		}
-	}
-	return out
-}
-
-// Remotes lists a checkout's distinct normalized remotes.
-func Remotes(dir string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, r := range remoteMap(dir) {
-		if !seen[r] {
-			seen[r] = true
-			out = append(out, r)
+		if inOrigin && ok && strings.ToLower(strings.TrimSpace(key)) == "url" {
+			if r := NormalizeRemote(strings.Trim(strings.TrimSpace(value), `"`)); r != "" && shareable(r) {
+				return r
+			}
+			return ""
 		}
 	}
-	sort.Strings(out)
-	return out
+	return ""
 }
 
 // GitRoots lists the checkouts enclosing dir, innermost first. The home

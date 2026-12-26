@@ -30,7 +30,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Setenv("CTX_GLOBAL", "off")
-	launchSync = func(delay, wait time.Duration) {} // no test starts a process
+	launchSync = func(delay, wait time.Duration) bool { return true } // no test starts a process
 	maybeUpdate = func(context.Context) {}
 	os.Unsetenv("CTX_NO_UPDATE")
 	// A real live install must not be visible; fakeHome clears this.

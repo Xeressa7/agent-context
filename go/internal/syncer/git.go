@@ -79,7 +79,8 @@ func gitEnv(extra ...string) []string {
 }
 
 func (r *repo) command(ctx context.Context, env []string, stdin []byte, args ...string) (string, error) {
-	base := []string{"-C", r.dir, "-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "maintenance.auto=false"}
+	base := []string{"-C", r.dir, "-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+		"-c", "core.longpaths=true"}
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 	cmd.Env = gitEnv(env...)
 	cmd.WaitDelay = 2 * time.Second
@@ -93,7 +94,7 @@ func (r *repo) command(ctx context.Context, env []string, stdin []byte, args ...
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return out.String(), &gitError{args: args[0], text: lastLine(errOut.String()), err: err}
+		return out.String(), &gitError{args: args[0], text: strings.TrimSpace(errOut.String()), err: err}
 	}
 	return out.String(), nil
 }
@@ -103,7 +104,9 @@ type gitError struct {
 	err        error
 }
 
-func (e *gitError) Error() string { return fmt.Sprintf("git %s: %v: %s", e.args, e.err, e.text) }
+func (e *gitError) Error() string {
+	return fmt.Sprintf("git %s: %v: %s", e.args, e.err, lastLine(e.text))
+}
 func (e *gitError) Unwrap() error { return e.err }
 
 func lastLine(s string) string {

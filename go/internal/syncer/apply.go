@@ -43,9 +43,9 @@ func (s *session) matches(data []byte, e entry) bool {
 	return err == nil && sameText(data, want)
 }
 
-// applyAll brings the files on disk to the new versions. Paths that could not
-// be updated because somebody changed them are returned.
-func (s *session) applyAll(changes tree, old func(string) entry) (failed []string, err error) {
+// applyAll brings the files on disk to the new versions. Files that could not
+// be updated are returned with the version their content is based on.
+func (s *session) applyAll(changes tree, old func(string) entry) (failed map[string]entry, err error) {
 	var oids []string
 	for _, e := range changes {
 		oids = append(oids, e.oid)
@@ -56,13 +56,48 @@ func (s *session) applyAll(changes tree, old func(string) entry) (failed []strin
 	}
 	type done struct{ id, path string }
 	var swaps []done
-	bad := map[string]bool{}
+	failed = map[string]entry{}
+	// A rename that only changes case is one file here, not a deletion and a
+	// new file: from maps the new name to the old one.
+	from, renamed := map[string]string{}, map[string]bool{}
+	if foldsCase {
+		byName := map[string]string{}
+		for p, e := range changes {
+			if e.oid == "" {
+				byName[strings.ToLower(p)] = p
+			}
+		}
+		for p, e := range changes {
+			if was, ok := byName[strings.ToLower(p)]; ok && e.oid != "" {
+				from[p], renamed[was] = was, true
+			}
+		}
+	}
+	base := func(p string) entry {
+		if was, ok := from[p]; ok {
+			return old(was)
+		}
+		return old(p)
+	}
 	for _, p := range sortedPaths(changes) {
-		id, ok := s.apply(p, old(p), changes[p], data[changes[p].oid])
+		if s.landed[p] {
+			s.again = true // whatever is there now was made from the new version
+			continue
+		}
+		if renamed[p] || unmanaged(changes[p]) || unmanaged(old(p)) {
+			continue
+		}
+		id, ok := s.apply(p, base(p), changes[p], data[changes[p].oid])
+		if was, isRename := from[p]; isRename && s.actualName(p) != p {
+			_ = os.Rename(s.abs(was), s.abs(p))
+		}
 		if !ok {
-			bad[p] = true
-		} else if id != "" {
-			swaps = append(swaps, done{id, p})
+			failed[p] = base(p)
+		} else {
+			s.markLanded(p)
+			if id != "" {
+				swaps = append(swaps, done{id, p})
+			}
 		}
 		s.step("apply")
 	}
@@ -71,22 +106,48 @@ func (s *session) applyAll(changes tree, old func(string) entry) (failed []strin
 	}
 	for _, sw := range swaps {
 		if !s.checkSwap(sw.id) {
-			bad[sw.path] = true
+			failed[sw.path] = base(sw.path)
 		}
 	}
 	for p, e := range changes {
-		if bad[p] {
+		if _, bad := failed[p]; bad || s.landed[p] || renamed[p] || unmanaged(e) || unmanaged(old(p)) {
 			continue
 		}
 		cur, readErr := os.ReadFile(s.abs(p))
-		if (e.oid == "" && !os.IsNotExist(readErr)) || (e.oid != "" && (readErr != nil || !s.matches(cur, e))) {
-			bad[p] = true
+		switch {
+		case e.oid == "":
+			if !os.IsNotExist(readErr) && s.actualName(p) == p {
+				failed[p] = base(p)
+			}
+		case readErr != nil:
+			failed[p] = base(p)
+		case !s.matches(cur, e):
+			// Saved a moment after the swap. Made from the new version it is an
+			// ordinary edit; otherwise its author had read the old one.
+			before, err := s.blob(base(p).oid)
+			if err != nil {
+				return nil, err
+			}
+			_, keeps, added, has := lineage(before, data[e.oid], cur)
+			if has > keeps || (added == 0 && keeps == 0) {
+				s.again = true
+			} else {
+				failed[p] = base(p)
+			}
 		}
 	}
-	for p := range bad {
-		failed = append(failed, p)
-	}
 	return failed, nil
+}
+
+// markLanded notes progress for resume; only merges keep such a list.
+func (s *session) markLanded(p string) {
+	if s.landed == nil {
+		return
+	}
+	if f, err := os.OpenFile(s.landedFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.WriteString(p + "\x00")
+		_ = f.Close()
+	}
 }
 
 // apply replaces one file if it still holds the old version. It returns a

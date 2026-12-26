@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 )
 
 // ScanFunc returns the reasons a file must not leave this computer.
-type ScanFunc func(path string, data []byte) []string
+type ScanFunc func(path string, data []byte) []Reason
 
 // Options configures one run.
 type Options struct {
@@ -26,6 +27,8 @@ type Options struct {
 	// Overwrites reports that a rewrite of sessions/CURRENT.md dropped another
 	// session's entry; the previous version is then kept as a copy. Optional.
 	Overwrites func(before, after []byte) bool
+	// AllowDeletions confirms deletions the guard would hold back.
+	AllowDeletions bool
 	// Timeout caps the whole run; network calls stop at it.
 	Timeout time.Duration
 	// Wait is how long to wait for a run already in progress.
@@ -64,6 +67,9 @@ type session struct {
 	basesDirty bool
 	arrivals   []Arrival
 	unsaved    map[string]bool
+	landed     map[string]bool // files of the current merge already on disk
+	again      bool            // something changed late: one more round
+	behind     bool            // the remote has commits that are not here yet
 	seq        int
 }
 
@@ -111,17 +117,20 @@ func Run(opts Options) (Status, error) {
 	status, _ := ReadStatus(dir)
 	status.LastTry = s.now()
 	err = s.run(&status)
-	status.Problem = ""
+	status.Problem, status.Kind = "", ""
 	if err != nil {
-		status.Problem = err.Error()
+		status.Problem, status.Kind = err.Error(), kindOf(err)
 	}
 	status.Held = s.held
 	if s.head != "" && s.tracking != "" {
 		status.Unpushed = s.count(s.tracking)
 	}
+	status.Behind = s.behind
 	if err == nil && !status.Offline {
-		status.LastOK = s.now()
+		status.LastOK, status.FailingSince = s.now(), time.Time{}
 		s.collectGarbage(&status)
+	} else if status.FailingSince.IsZero() {
+		status.FailingSince = s.now()
 	}
 	if werr := writeJSON(filepath.Join(s.work, "status.json"), status); err == nil {
 		err = werr
@@ -174,6 +183,9 @@ func (s *session) unfinished() string {
 	return ""
 }
 
+// locate finds branch and remote. The branch is remembered from the first run:
+// notes committed on whatever branch somebody left checked out would go
+// astray.
 func (s *session) locate() error {
 	raw, err := os.ReadFile(filepath.Join(s.gitDir, "HEAD"))
 	if err != nil {
@@ -183,9 +195,27 @@ func (s *session) locate() error {
 		return err
 	}
 	s.branch = strings.TrimSpace(strings.TrimPrefix(string(raw), "ref:"))
+	pinFile := filepath.Join(s.work, "branch")
+	pinned := ""
+	if raw, err := os.ReadFile(pinFile); err == nil {
+		pinned = strings.TrimSpace(string(raw))
+	} else if raw, err := os.ReadFile(filepath.Join(s.gitDir, "refs", "remotes", "origin", "HEAD")); err == nil {
+		if main, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "ref: refs/remotes/origin/"); ok {
+			pinned = "refs/heads/" + main
+		}
+	}
 	name, ok := strings.CutPrefix(s.branch, "refs/heads/")
 	if !ok {
-		return errors.New("hafiza deposu bir dalda degil (detached HEAD)")
+		return &problem{KindBranch, "hafiza deposu bir dalda degil (detached HEAD)"}
+	}
+	if pinned == "" {
+		pinned = s.branch
+	}
+	if pinned != s.branch {
+		return &problem{KindBranch, "hafiza deposu baska bir dalda: " + name + ", beklenen " + strings.TrimPrefix(pinned, "refs/heads/")}
+	}
+	if err := os.WriteFile(pinFile, []byte(pinned+"\n"), 0o600); err != nil {
+		return err
 	}
 	s.remote = s.config["branch."+name+".remote"]
 	if s.remote == "" || s.remote == "." {
@@ -215,7 +245,7 @@ func (s *session) run(status *Status) error {
 		return err
 	}
 	if open := s.unfinished(); open != "" {
-		return errors.New("hafiza deposunda yarim kalmis bir git islemi var (" + open + ")")
+		return &problem{KindUnfinished, "hafiza deposunda yarim kalmis bir git islemi var (" + open + ")"}
 	}
 	s.loadBases()
 	readJSON(filepath.Join(s.work, "arrivals.json"), &s.arrivals)
@@ -226,6 +256,9 @@ func (s *session) run(status *Status) error {
 		return err
 	}
 	s.step("start")
+	if err := s.resume(); err != nil {
+		return err
+	}
 
 	status.Offline = false
 	for round := 0; round < maxRounds; round++ {
@@ -239,10 +272,10 @@ func (s *session) run(status *Status) error {
 			}
 			return err
 		}
+		s.again = false
 		remote, err := s.fetch(ctx)
 		if err != nil {
-			status.Offline = true
-			return nil // silent: the next run tries again
+			return s.unreachable(status, err)
 		}
 		s.step("fetched")
 		if err := s.integrate(remote); err != nil {
@@ -253,6 +286,10 @@ func (s *session) run(status *Status) error {
 		}
 		if s.head == "" {
 			return nil // both sides are empty
+		}
+		s.behind = false
+		if err := s.markSeen(remote); err != nil {
+			return err
 		}
 		if s.head != remote {
 			if err := s.gate(remote); err != nil {
@@ -265,15 +302,20 @@ func (s *session) run(status *Status) error {
 			if err := s.push(ctx); err != nil {
 				now, lsErr := s.remoteHead(ctx)
 				if lsErr != nil {
-					status.Offline = true
-					return nil
+					return s.unreachable(status, lsErr)
 				}
 				if now != remote {
 					continue // another computer was faster
 				}
+				if authFailure(err) {
+					return s.unreachable(status, err)
+				}
 				return errors.New("gonderilemedi: " + err.Error())
 			}
 			s.step("pushed")
+			if err := s.markSeen(s.head); err != nil {
+				return err
+			}
 		}
 		if !s.retryBases() || round >= maxEditRounds {
 			return nil // a file that never rests is merged by a later run
@@ -283,18 +325,79 @@ func (s *session) run(status *Status) error {
 }
 
 // retryBases: a file was being edited while its new version arrived. Another
-// round merges the edit, unless the file is deliberately held back.
+// round merges the edit, unless the file is deliberately held back or its new
+// version cannot be written at all, which is reported.
 func (s *session) retryBases() bool {
 	held := map[string]bool{}
 	for _, h := range s.held {
 		held[h.Path] = true
 	}
-	for p := range s.bases {
-		if !held[p] {
-			return true
+	retry := s.again
+	for p, base := range s.bases {
+		if held[p] {
+			continue
 		}
+		data, err := os.ReadFile(s.abs(p))
+		if (base.Oid == "" && os.IsNotExist(err)) || (err == nil && s.matches(data, base.entry())) {
+			s.held = append(s.held, Held{Path: p, Reasons: []Reason{{Kind: KindTechnical,
+				Text: "yeni surum yazilamadi (salt okunur, kilitli ya da yolu cok uzun)"}}})
+			continue
+		}
+		retry = true
 	}
-	return false
+	return retry
+}
+
+// ---------------------------------------------------------------- problems
+
+const (
+	KindAuth       = "auth"
+	KindBranch     = "branch"
+	KindUnfinished = "unfinished"
+	KindHistory    = "history"
+	KindOther      = "other"
+)
+
+type problem struct{ kind, text string }
+
+func (p *problem) Error() string { return p.text }
+
+func kindOf(err error) string {
+	var p *problem
+	if errors.As(err, &p) {
+		return p.kind
+	}
+	return KindOther
+}
+
+var authMessage = regexp.MustCompile(`(?i)authentication failed|could not read (?:username|password)|permission (?:to .* )?denied|terminal prompts disabled|invalid (?:username|credentials)|repository not found|returned error: 40[13]|host key verification failed|access denied`)
+
+func authFailure(err error) bool {
+	var g *gitError
+	return errors.As(err, &g) && authMessage.MatchString(g.text)
+}
+
+// unreachable separates "no network", which is silent and passes, from a
+// refusal that only a person can fix.
+func (s *session) unreachable(status *Status, err error) error {
+	if authFailure(err) {
+		return &problem{KindAuth, "uzak depo girisi reddetti"}
+	}
+	if kindOf(err) != KindOther {
+		return err
+	}
+	status.Offline = true
+	return nil
+}
+
+// NeedsAttention reports a state that will not pass by itself: a problem only
+// a person can solve, or a day without success while something is waiting.
+func (s Status) NeedsAttention(now time.Time) bool {
+	if s.Problem != "" && s.Kind != KindOther {
+		return true
+	}
+	return !s.FailingSince.IsZero() && now.Sub(s.FailingSince) > 24*time.Hour &&
+		(s.Problem != "" || s.Unpushed > 0 || s.Behind)
 }
 
 func (s *session) network(ctx context.Context, args ...string) (string, error) {
@@ -324,17 +427,46 @@ func (s *session) remoteHead(ctx context.Context) (string, error) {
 // one ls-remote is the whole cost.
 func (s *session) fetch(ctx context.Context) (string, error) {
 	head, err := s.remoteHead(ctx)
-	if err != nil || head == "" {
+	if err != nil {
 		return "", err
 	}
-	if s.ref(s.tracking) == head {
+	seen := s.ref(seenRef)
+	if seen == "" {
+		seen = s.ref(s.tracking)
+	}
+	if head == "" {
+		if seen != "" {
+			return "", &problem{KindHistory, "uzak depodaki dal silinmis"}
+		}
+		return "", nil
+	}
+	s.behind = head != seen
+	if s.ref(s.tracking) == head && head == seen {
 		return head, nil
 	}
 	if _, err := s.network(ctx, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", s.remote,
 		"+"+s.remoteRef+":"+s.tracking); err != nil {
 		return "", err
 	}
-	return s.ref(s.tracking), nil
+	if seen != "" && seen != head {
+		if _, err := s.git("merge-base", "--is-ancestor", seen, head); err != nil {
+			return "", &problem{KindHistory, "uzak deponun gecmisi yeniden yazilmis"}
+		}
+	}
+	return head, nil
+}
+
+// seenRef is the newest remote commit this clone holds. If the remote no
+// longer contains it, somebody rewrote its history, perhaps to purge
+// something: pushing our copy would bring that back.
+const seenRef = "refs/ctx/seen"
+
+func (s *session) markSeen(remote string) error {
+	if remote == "" || s.ref(seenRef) == remote {
+		return nil
+	}
+	_, err := s.git("update-ref", seenRef, remote)
+	return err
 }
 
 func (s *session) push(ctx context.Context) error {
@@ -367,17 +499,7 @@ func (s *session) integrate(remote string) error {
 		if err != nil {
 			return err
 		}
-		changes = tree{}
-		for p, e := range theirs {
-			if mine[p] != e {
-				changes[p] = e
-			}
-		}
-		for p := range mine {
-			if _, still := theirs[p]; !still {
-				changes[p] = entry{}
-			}
-		}
+		changes = diffTrees(mine, theirs)
 	} else {
 		if changes, lost, err = s.mergeTrees(s.head, remote, common, s.opts.Scan); err != nil {
 			return err
@@ -387,26 +509,94 @@ func (s *session) integrate(remote string) error {
 		}
 	}
 	s.step("merged")
+	s.clearPending()
+	return s.install(pending{From: s.head, To: target, Lost: lost}, mine, changes)
+}
 
+// pending is a merge on its way to the disk. Without it, a run that dies half
+// way would make the next one take the files already written for local edits.
+type pending struct {
+	From string          `json:"from"`
+	To   string          `json:"to"`
+	Lost map[string]bool `json:"lost,omitempty"`
+}
+
+func (s *session) pendingFile() string { return filepath.Join(s.work, "pending.json") }
+func (s *session) landedFile() string  { return filepath.Join(s.work, "landed") }
+
+// install writes a merge to the disk and moves the branch to it.
+func (s *session) install(job pending, mine, changes tree) error {
+	if err := writeJSON(s.pendingFile(), job); err != nil {
+		return err
+	}
+	s.landed = map[string]bool{}
+	if raw, err := os.ReadFile(s.landedFile()); err == nil {
+		for _, p := range strings.Split(string(raw), "\x00") {
+			s.landed[p] = true
+		}
+	}
 	failed, err := s.applyAll(changes, func(p string) entry { return mine[p] })
 	if err != nil {
 		return err
 	}
-	for _, p := range failed {
-		s.needBase(p, ancestor(mine[p], lost[p]))
+	for p, base := range failed {
+		s.needBase(p, ancestor(base, job.Lost[p]))
 	}
 	if err := s.saveBases(); err != nil {
 		return err
 	}
 	s.step("applied")
-	before := s.head
-	if err := s.advance(s.branch, s.head, target, changes, "changes from "+s.remote); err != nil {
+	if err := s.advance(s.branch, job.From, job.To, changes, "changes from "+s.remote); err != nil {
 		return err
 	}
-	s.head = target
+	s.head = job.To
 	s.step("advanced")
+	s.clearPending()
 	s.removeEmptyDirs(changes)
-	return s.recordArrivals(before, remote, mine, changes, lost)
+	return s.recordArrivals(job.From, job.To, mine, changes)
+}
+
+func (s *session) clearPending() {
+	os.Remove(s.pendingFile())
+	os.Remove(s.landedFile())
+	s.landed = nil
+}
+
+// resume finishes a merge an earlier run was writing when it died.
+func (s *session) resume() error {
+	var job pending
+	if !readJSON(s.pendingFile(), &job) || job.From != s.ref(s.branch) || s.value("cat-file", "-t", job.To) != "commit" {
+		s.clearPending()
+		return nil
+	}
+	mine, err := s.tree(job.From)
+	if err != nil {
+		return err
+	}
+	theirs, err := s.tree(job.To)
+	if err != nil {
+		return err
+	}
+	if err := s.install(job, mine, diffTrees(mine, theirs)); err != nil && !errors.Is(err, errMoved) {
+		return err
+	}
+	return nil
+}
+
+// diffTrees lists what turns one tree into another.
+func diffTrees(from, to tree) tree {
+	changes := tree{}
+	for p, e := range to {
+		if from[p] != e {
+			changes[p] = e
+		}
+	}
+	for p := range from {
+		if _, still := to[p]; !still {
+			changes[p] = entry{}
+		}
+	}
+	return changes
 }
 
 // ancestor is what an edit of our version has in common with the merged one:
@@ -418,7 +608,7 @@ func ancestor(ours entry, lost bool) entry {
 	return ours
 }
 
-func (s *session) recordArrivals(before, remote string, mine, changes tree, lost map[string]bool) error {
+func (s *session) recordArrivals(before, remote string, mine, changes tree) error {
 	hosts := map[string]string{}
 	rng := remote
 	if before != "" {
@@ -459,7 +649,7 @@ func (s *session) recordArrivals(before, remote string, mine, changes tree, lost
 			title = titleOf(data[mine[p].oid])
 		}
 		s.arrivals = append(s.arrivals, Arrival{Seq: next, At: s.now(), Path: p, Host: hosts[p],
-			Title: title, Old: ancestor(mine[p], lost[p]).oid, New: changes[p].oid,
+			Title: title, Old: mine[p].oid, New: changes[p].oid,
 			Private: core.Private(core.ParseFrontMatter(string(data[changes[p].oid])))})
 		next++
 	}

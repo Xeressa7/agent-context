@@ -3,7 +3,6 @@ package store
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/brain"
 )
@@ -80,9 +79,39 @@ func (c Context) ConsumerBase() string {
 	return c.MemoryPath
 }
 
-// ManifestMemory is the memory folder a manifest means on this machine.
+// ManifestMemory is the memory folder a manifest means on this machine. In the
+// shared memory the project's origin decides: a missing folder is linked
+// inside the project (or used directly when that is not possible), and a link
+// left behind by a renamed project folder is corrected.
 func ManifestMemory(manifestPath string, data Manifest) string {
-	return sharedMemoryPath(manifestPath, data.Str("project"), MemoryPathFor(manifestPath, data.Str("memory_path")))
+	memory := MemoryPathFor(manifestPath, data.Str("memory_path"))
+	mem := GlobalMemory()
+	if mem == "" {
+		return memory
+	}
+	root := filepath.Dir(manifestPath)
+	info, err := os.Lstat(memory)
+	if err == nil && info.IsDir() && !InShared(memory) {
+		return memory
+	}
+	p, ok := brain.Lookup(mem, root)
+	if !ok {
+		return memory
+	}
+	brain.Record(root, p.ID)
+	if err == nil {
+		if brain.Repoint(mem, p, memory) {
+			return memory
+		}
+		if _, err := os.Lstat(memory); err == nil && !InShared(memory) {
+			return memory // a link elsewhere is not ours to replace
+		}
+		return p.Dir
+	}
+	if rel, err := filepath.Rel(root, memory); err == nil && filepath.IsLocal(rel) && rel != "." && brain.Link(p, memory) == nil {
+		return memory
+	}
+	return p.Dir
 }
 
 // InShared reports whether a memory folder is part of the shared repository
@@ -94,41 +123,4 @@ func InShared(memory string) bool {
 	}
 	_, inside := brain.Within(mem, memory)
 	return inside
-}
-
-// sharedMemoryPath corrects a manifest's memory path for the shared memory. A
-// folder that is absent on this machine is linked inside the project, or used
-// directly when that is not possible; a link left pointing at another
-// project's folder is bypassed.
-func sharedMemoryPath(manifestPath, name, memory string) string {
-	mem := GlobalMemory()
-	if mem == "" {
-		return memory
-	}
-	root := filepath.Dir(manifestPath)
-	if _, err := os.Stat(memory); err == nil {
-		if rel, inside := brain.Within(mem, memory); inside {
-			if p, ok := brain.Lookup(mem, root, ""); ok && rel != brain.ProjectsDir+"/"+p.ID {
-				return p.Dir
-			}
-			if id, inProjects := strings.CutPrefix(rel, brain.ProjectsDir+"/"); inProjects {
-				brain.Record(root, id)
-			}
-		}
-		return memory
-	}
-	p, ok := brain.Lookup(mem, root, name)
-	if !ok {
-		return memory
-	}
-	brain.Record(root, p.ID)
-	if rel, err := filepath.Rel(root, memory); err == nil && filepath.IsLocal(rel) && rel != "." {
-		if brain.Link(p, memory) == nil {
-			return memory
-		}
-		if _, err := os.Lstat(memory); err == nil {
-			return memory // something else is there: not ours to replace
-		}
-	}
-	return p.Dir
 }

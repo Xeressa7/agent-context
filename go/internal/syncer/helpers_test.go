@@ -98,9 +98,9 @@ func (c *clone) read(p string) string {
 
 var testSecret = regexp.MustCompile(`SECRET-[a-z0-9]+`)
 
-func testScan(_ string, data []byte) []string {
+func testScan(_ string, data []byte) []Reason {
 	if testSecret.Match(data) {
-		return []string{"secret"}
+		return []Reason{{Kind: KindSecret, Text: "test"}}
 	}
 	return nil
 }

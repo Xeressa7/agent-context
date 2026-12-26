@@ -204,3 +204,10 @@ func currentTourFindings(memory string) []Finding {
 	}
 	return findings
 }
+
+// gitFeed runs git with input and returns raw output.
+func gitFeed(dir, input string, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Stdin = strings.NewReader(input)
+	return cmd.Output()
+}

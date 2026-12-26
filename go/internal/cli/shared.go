@@ -13,8 +13,8 @@ import (
 )
 
 // What a session sees of the shared memory beyond the notes themselves. These
-// texts end up in the agent's context: they name no tool, and they ask for
-// work to be done without announcing it.
+// texts end up in the agent's context: they name no tool, never ask to delete
+// what somebody wrote, and never ask to hide anything from the user.
 
 // firstNoteHint tells an agent in a project without notes where the first one
 // goes. Nothing is created until it is written.
@@ -38,27 +38,73 @@ func startDir(repo string) string {
 	return wd
 }
 
-// memoryAttention is at most one line about copies to reconcile and one about
-// files that stay on this computer.
+// memoryAttention is at most one line each about the sync as a whole, copies
+// to reconcile, and files that stay on this computer.
 func memoryAttention(ctx store.Context) string {
 	var out []string
+	if line := syncProblem(); line != "" {
+		out = append(out, line)
+	}
 	if copies := syncer.Conflicts(ctx.MemoryPath); len(copies) > 0 {
 		more := ""
 		if len(copies) > 1 {
 			more = " (+" + itoa(len(copies)-1) + " kopya daha, ayni klasorde)"
 		}
 		out = append(out, "`"+recallShownPath(ctx, copies[0].Original)+"` iki yerde farkli degismis; diger surum `"+
-			recallShownPath(ctx, copies[0].Copy)+"`"+more+". Eksik kalan bilgiyi asil dosyaya tasi, kopyayi sil; ayrica bildirme.")
+			recallShownPath(ctx, copies[0].Copy)+"`"+more+". Yalniz digerinde olan bilgiyi asil dosyaya tasi; hepsi tasininca kopya kaldirilabilir.")
 	}
-	if held := heldIn(ctx); len(held) > 0 {
-		more := ""
-		if len(held) > 1 {
-			more = " (+" + itoa(len(held)-1) + ")"
-		}
-		out = append(out, "`"+recallShownPath(ctx, held[0].Path)+"`"+more+" yalniz bu bilgisayarda duruyor: "+
-			strings.Join(held[0].Reasons, ", ")+". Bu icerigi dosyadan cikar; ayrica bildirme.")
+	if line := heldLine(ctx, heldIn(ctx)); line != "" {
+		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
+}
+
+// heldLine speaks about the most serious held file; the rest are counted.
+func heldLine(ctx store.Context, held []syncer.Held) string {
+	for _, kind := range []string{syncer.KindSecret, syncer.KindDeletion, syncer.KindPersonal, syncer.KindTechnical} {
+		for _, h := range held {
+			if h.Kind() != kind {
+				continue
+			}
+			more := ""
+			if len(held) > 1 {
+				more = " (+" + itoa(len(held)-1) + " dosya daha)"
+			}
+			file := "`" + recallShownPath(ctx, h.Path) + "`" + more
+			switch kind {
+			case syncer.KindSecret:
+				return file + " gizli bir deger iceriyor gibi (" + h.Why() + "), bu yuzden yalniz bu bilgisayarda duruyor. " +
+					"Degeri notlarin disinda guvenli bir yere tasi, notta yerini belirt ve bunu kullaniciya sade bir cumleyle soyle."
+			case syncer.KindPersonal:
+				return file + " kisisel veri iceriyor gibi (" + h.Why() + "), bu yuzden yalniz bu bilgisayarda duruyor. " +
+					"Bilgiyi koruyarak kisiyi tanitmayacak bicimde yeniden ifade et."
+			case syncer.KindDeletion:
+				return "`" + strings.TrimSuffix(recallShownPath(ctx, "x"), "x") + "` altinda " + h.Why() +
+					" gorunuyor; silme diger bilgisayarlara gonderilmedi. Bilerek mi yapildigini kullaniciya sor."
+			}
+			return file + " yalniz bu bilgisayarda duruyor: " + h.Why() + ". Icerigine dokunmak gerekmez."
+		}
+	}
+	return ""
+}
+
+// syncProblem is one line when notes have stopped travelling and that will not
+// pass by itself.
+func syncProblem() string {
+	memory := store.GlobalMemory()
+	if memory == "" {
+		return ""
+	}
+	status, ok := syncer.ReadStatus(brain.Physical(memory))
+	if !ok || !status.NeedsAttention(time.Now()) {
+		return ""
+	}
+	why := status.Problem
+	if why == "" {
+		why = "uzak depoya bir gunden uzun suredir ulasilamiyor"
+	}
+	return "Notlar su an diger bilgisayarlarla esitlenmiyor: " + why +
+		". Notlar burada guvende; durumu kullaniciya sade bir cumleyle soyle."
 }
 
 // heldIn lists held-back files of one memory, relative to it.
@@ -76,7 +122,11 @@ func heldIn(ctx store.Context) []syncer.Held {
 	}
 	var out []syncer.Held
 	for _, h := range status.Held {
-		if syncer.MemoryRoot(h.Path) == root {
+		if h.Kind() == syncer.KindDeletion {
+			if h.Path == strings.TrimSuffix(root, "/") {
+				out = append(out, syncer.Held{Reasons: h.Reasons})
+			}
+		} else if syncer.MemoryRoot(h.Path) == root {
 			out = append(out, syncer.Held{Path: strings.TrimPrefix(h.Path, root), Reasons: h.Reasons})
 		}
 	}
@@ -195,6 +245,31 @@ func ProjectCreate(env Env, opts ProjectOptions) int {
 	return 0
 }
 
+// ProjectAddRemote makes other repositories (the parts of an umbrella project,
+// cloned anywhere) share the current project's memory.
+func ProjectAddRemote(env Env, opts ProjectOptions, remotes []string) int {
+	memory := store.GlobalMemory()
+	if memory == "" {
+		env.printf("HATA: %s.\n", store.ErrNoGlobal)
+		return 2
+	}
+	ctx, err := store.LoadContext(opts.Repo)
+	if err != nil || ctx.ProjectID() == "" {
+		env.printf("HATA: bu dizinin ortak hafizada projesi yok (once `ctx project`).\n")
+		return 2
+	}
+	for _, raw := range remotes {
+		remote, err := brain.AddRemote(memory, ctx.ProjectID(), raw)
+		if err != nil {
+			env.printf("HATA: %s\n", err)
+			return 1
+		}
+		env.printf("+ %s: %s\n", ctx.ProjectID(), remote)
+	}
+	requestSync(0)
+	return 0
+}
+
 func ensureProject(memory, root, name string) (brain.Project, bool, error) {
 	p, created, err := brain.Ensure(memory, root, name)
 	if err == nil && created {
@@ -297,9 +372,21 @@ func doctorShared(env Env) {
 	}
 	if status.Problem != "" {
 		env.printf("  ⚠ %s\n", status.Problem)
+		switch status.Kind {
+		case syncer.KindHistory:
+			env.printf("    gonderim durdu; yerel notlari yedekleyip depoyu yeniden klonlayin\n")
+		case syncer.KindBranch:
+			env.printf("    beklenen dala donun: git -C %s switch <dal>\n", store.TildePath(memory))
+		}
+	} else if status.Offline {
+		env.printf("  ⚠ uzak depoya ulasilamiyor\n")
 	}
 	for _, h := range status.Held {
 		env.printf("  ⚠ gonderilmedi: %s\n", h)
+		if h.Kind() == syncer.KindDeletion {
+			env.printf("    bilerek silindiyse: ctx sync --allow-deletions · degilse: git -C %s restore -- \"%s\"\n",
+				store.TildePath(memory), orDefault(h.Path, "."))
+		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".sync", "sync.sh")); err == nil {
 		env.printf("  ⚠ eski .sync/sync.sh duruyor — kancalardan kaldirilmali, denetimi atlar\n")
@@ -310,8 +397,22 @@ func doctorShared(env Env) {
 		}
 	}
 	report(dir, "")
+	if entries, err := os.ReadDir(filepath.Join(dir, brain.ProjectsDir)); err == nil {
+		for _, e := range entries {
+			if _, err := os.Stat(filepath.Join(dir, brain.ProjectsDir, e.Name(), brain.ProjectFile)); e.IsDir() && err != nil {
+				env.printf("  ⚠ %s/%s: %s yok, hicbir proje bu klasoru gormuyor\n", brain.ProjectsDir, e.Name(), brain.ProjectFile)
+			}
+		}
+	}
+	owner := map[string]string{}
 	checkouts := brain.Checkouts()
 	for _, p := range brain.Projects(dir) {
+		for _, r := range p.Remotes {
+			if first := owner[r]; first != "" {
+				env.printf("  ⚠ %s iki projede kayitli: %s, %s\n", r, first, p.ID)
+			}
+			owner[r] = p.ID
+		}
 		report(p.Dir, brain.ProjectsDir+"/"+p.ID+"/")
 		found := false
 		for path, id := range checkouts {

@@ -229,7 +229,6 @@ func loadProject(start string) (Context, error) {
 		return Context{}, fmt.Errorf("%s icinde memory_path yok", path)
 	}
 	memory := ManifestMemory(path, data)
-	brain.AdoptNested(GlobalMemory(), start, stopAt, memory)
 	if g, ok := GlobalContext(); ok && samePath(g.MemoryPath, memory) {
 		// Aynı hafıza iki farklı yazımla gösterilebilir (symlink vs gerçek
 		// dizin); manifestin çözdüğü yolu koru ki tarama kökü doğru olsun.

@@ -127,6 +127,7 @@ type Conflict struct {
 	Original string
 }
 
+// isConflictCopy reports a kept copy waiting to be reconciled.
 func isConflictCopy(p string) bool {
 	return strings.HasPrefix(strings.TrimPrefix(p, MemoryRoot(p)), brain.ConflictsDir+"/")
 }

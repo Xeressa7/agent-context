@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -52,7 +54,7 @@ func Projects(brainDir string) []Project {
 func byID(brainDir, id string) (Project, bool) {
 	dir := filepath.Join(brainDir, ProjectsDir, id)
 	raw, err := os.ReadFile(filepath.Join(dir, ProjectFile))
-	if err != nil {
+	if id == "" || err != nil {
 		return Project{}, false
 	}
 	p := parseProject(raw)
@@ -87,39 +89,19 @@ func parseProject(raw []byte) Project {
 	return p
 }
 
-// Lookup finds the project a directory belongs to. A shared remote decides;
-// then what this machine recorded for a checkout without one; a bare name
-// (from a manifest) only when no remote could contradict it.
-func Lookup(brainDir, root, name string) (Project, bool) {
-	projects := Projects(brainDir)
-	if len(projects) == 0 {
-		return Project{}, false
+// Lookup finds the project a directory belongs to by its origin. A checkout
+// without one is known only to the machine that created its project.
+func Lookup(brainDir, root string) (Project, bool) {
+	origin := Origin(root)
+	if origin == "" {
+		p, ok := byID(brainDir, recordedID(root))
+		p.Root = root
+		return p, ok && len(p.Remotes) == 0
 	}
-	remotes := Remotes(root)
-	have := map[string]bool{}
-	for _, r := range remotes {
-		have[r] = true
-	}
-	for _, p := range projects {
-		for _, r := range p.Remotes {
-			if have[r] {
-				p.Root = root
-				return p, true
-			}
-		}
-	}
-	if id := recordedID(root); id != "" {
-		if p, ok := byID(brainDir, id); ok && len(p.Remotes) == 0 {
+	for _, p := range Projects(brainDir) {
+		if slices.Contains(p.Remotes, origin) {
 			p.Root = root
 			return p, true
-		}
-	}
-	if name != "" {
-		for _, p := range projects {
-			if (p.Name == name || p.ID == name) && (len(recordable(remotes)) == 0 || len(p.Remotes) == 0) {
-				p.Root = root
-				return p, true
-			}
 		}
 	}
 	return Project{}, false
@@ -149,102 +131,59 @@ func Find(brainDir, start, stopAt string) (Project, bool) {
 		}
 		return Project{}, false
 	}
-	var nested []string
-	for _, root := range rootsBelow(brainDir, start, stopAt) {
-		if p, ok := Lookup(brainDir, root, ""); ok {
-			Record(root, p.ID)
-			adopt(brainDir, p, nested)
-			return p, true
-		}
-		nested = append(nested, root)
-	}
-	return Project{}, false
-}
-
-func rootsBelow(brainDir, start, stopAt string) []string {
-	var out []string
 	for _, root := range GitRoots(brainDir, start) {
 		if stopAt != "" {
 			if _, below := Within(stopAt, root); !below {
 				break
 			}
 		}
-		out = append(out, root)
-	}
-	return out
-}
-
-// AdoptNested records the checkouts between start and a manifest's folder as
-// parts of the manifest's project.
-func AdoptNested(brainDir, start, manifestDir, memory string) {
-	if brainDir == "" {
-		return
-	}
-	rel, ok := Within(brainDir, memory)
-	if id, inProjects := strings.CutPrefix(rel, ProjectsDir+"/"); ok && inProjects && !strings.Contains(id, "/") {
-		if p, ok := byID(brainDir, id); ok {
-			adopt(brainDir, p, rootsBelow(brainDir, start, manifestDir))
+		if p, ok := Lookup(brainDir, root); ok {
+			Record(root, p.ID)
+			return p, true
 		}
 	}
+	return Project{}, false
 }
 
-// adopt adds the remotes of nested repositories that use their parent's
-// memory, so a clone of one elsewhere finds the same project. Only the
-// project's own account counts: a vendored third-party clone is not a part.
-func adopt(brainDir string, p Project, nested []string) {
-	accounts := map[string]bool{}
-	for _, r := range p.Remotes {
-		accounts[account(r)] = true
+func lexicallyWithin(root, path string) bool {
+	a, errA := filepath.Abs(root)
+	b, errB := filepath.Abs(path)
+	if errA != nil || errB != nil {
+		return false
 	}
-	var add []string
-	for _, root := range nested {
-		for _, r := range recordable(Remotes(root)) {
-			if accounts[account(r)] {
-				add = append(add, r)
+	rel, err := filepath.Rel(a, b)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// AddRemote makes another repository part of a project. Only a person decides
+// this; nothing is added on its own.
+func AddRemote(brainDir, id, raw string) (string, error) {
+	remote := NormalizeRemote(raw)
+	if remote == "" || !shareable(remote) {
+		return "", fmt.Errorf("uzak adres taninmadi")
+	}
+	for _, p := range Projects(brainDir) {
+		if slices.Contains(p.Remotes, remote) {
+			if p.ID == id {
+				return remote, nil
 			}
+			return "", fmt.Errorf("%s zaten %s projesinde", remote, p.ID)
 		}
 	}
-	if len(add) == 0 {
-		return
-	}
-	for _, other := range Projects(brainDir) {
-		for _, r := range other.Remotes {
-			add = without(add, r) // taken, by this project or another
-		}
-	}
-	if len(add) == 0 {
-		return
+	p, ok := byID(brainDir, id)
+	if !ok {
+		return "", fmt.Errorf("proje yok: %s", id)
 	}
 	file := filepath.Join(p.Dir, ProjectFile)
-	raw, err := os.ReadFile(file)
+	text, err := os.ReadFile(file)
 	if err != nil {
-		return
+		return "", err
 	}
 	tmp := file + ".tmp"
-	if os.WriteFile(tmp, withRemotes(raw, append(add, p.Remotes...)), 0o644) == nil {
-		if os.Rename(tmp, file) != nil {
-			os.Remove(tmp)
-		}
+	if err := os.WriteFile(tmp, withRemotes(text, append(p.Remotes, remote)), 0o644); err != nil {
+		return "", err
 	}
-}
-
-func without(list []string, drop string) []string {
-	out := list[:0]
-	for _, s := range list {
-		if s != drop {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// account is a remote's host/owner.
-func account(remote string) string {
-	parts := strings.SplitN(remote, "/", 3)
-	if len(parts) < 3 {
-		return remote
-	}
-	return parts[0] + "/" + parts[1]
+	return remote, os.Rename(tmp, file)
 }
 
 // withRemotes rewrites the remotes line: sorted, no duplicates.
@@ -286,14 +225,14 @@ func AlternativeID(remote string) string {
 	return slug(parts[len(parts)-2] + "-" + parts[len(parts)-1])
 }
 
-func lexicallyWithin(root, path string) bool {
-	a, errA := filepath.Abs(root)
-	b, errB := filepath.Abs(path)
-	if errA != nil || errB != nil {
-		return false
+// MainRemote is the remote a folder was named after.
+func MainRemote(id string, remotes []string) string {
+	for _, r := range remotes {
+		if slug(r[strings.LastIndex(r, "/")+1:]) == id || AlternativeID(r) == id {
+			return r
+		}
 	}
-	rel, err := filepath.Rel(a, b)
-	return err == nil && filepath.IsLocal(rel)
+	return remotes[0]
 }
 
 // Candidate is the git project around start that has no memory yet, with the
@@ -307,7 +246,7 @@ func Candidate(brainDir, start string) (Project, bool) {
 		return Project{}, false
 	}
 	root := roots[0]
-	if _, known := Lookup(brainDir, root, ""); known {
+	if _, known := Lookup(brainDir, root); known {
 		return Project{}, false
 	}
 	p := newProject(brainDir, root, "")
@@ -321,7 +260,7 @@ func Ensure(brainDir, root, name string) (Project, bool, error) {
 	if brainDir == "" {
 		return Project{}, false, errors.New("no shared memory")
 	}
-	if p, ok := Lookup(brainDir, root, name); ok {
+	if p, ok := Lookup(brainDir, root); ok {
 		Record(root, p.ID)
 		return p, false, nil
 	}
@@ -338,40 +277,23 @@ func Ensure(brainDir, root, name string) (Project, bool, error) {
 }
 
 func newProject(brainDir, root, name string) Project {
-	remotes := remoteMap(root)
-	main := remotes["origin"]
-	usable := recordable(Remotes(root))
-	if len(recordable([]string{main})) == 0 {
-		main = ""
-	}
-	if main == "" && len(usable) > 0 {
-		main = usable[0]
-	}
-	// An upstream belongs to someone else and may be a project of its own.
-	var all []string
-	for _, r := range usable {
-		if account(r) == account(main) {
-			all = append(all, r)
-		}
-	}
+	origin := Origin(root)
 	repo := filepath.Base(root)
-	owner := ""
-	if main != "" {
-		parts := strings.Split(main, "/")
-		repo, owner = parts[len(parts)-1], parts[len(parts)-2]
+	identity := Physical(root)
+	var remotes []string
+	if origin != "" {
+		repo = origin[strings.LastIndex(origin, "/")+1:]
+		identity = origin
+		remotes = []string{origin}
 	}
 	if name == "" {
 		name = repo
 	}
-	identity := main
-	if identity == "" {
-		identity = Physical(root)
-	}
 	sum := sha256.Sum256([]byte(identity))
 	base := slug(repo)
 	candidates := []string{base}
-	if owner != "" {
-		candidates = append(candidates, AlternativeID(main))
+	if origin != "" {
+		candidates = append(candidates, AlternativeID(origin))
 	}
 	candidates = append(candidates, base+"-"+hex.EncodeToString(sum[:3]))
 	id := candidates[len(candidates)-1]
@@ -381,7 +303,7 @@ func newProject(brainDir, root, name string) Project {
 			break
 		}
 	}
-	return Project{ID: id, Name: strings.Join(strings.Fields(name), " "), Remotes: all,
+	return Project{ID: id, Name: strings.Join(strings.Fields(name), " "), Remotes: remotes,
 		Dir: filepath.Join(brainDir, ProjectsDir, id), Root: root}
 }
 
@@ -391,6 +313,9 @@ func idFree(brainDir, id, root string) bool {
 	dir := filepath.Join(brainDir, ProjectsDir, id)
 	if _, err := os.Stat(filepath.Join(dir, ProjectFile)); err == nil {
 		return false
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return true // a name must not depend on what this machine looked at before
 	}
 	owner := recordedRoot(id)
 	return owner == "" || SameDir(owner, root)

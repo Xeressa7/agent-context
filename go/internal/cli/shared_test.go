@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,7 +192,7 @@ func TestFirstNoteCreatesTheProject(t *testing.T) {
 
 	var delays []time.Duration
 	launch := launchSync
-	launchSync = func(delay, wait time.Duration) { delays = append(delays, delay+wait) }
+	launchSync = func(delay, wait time.Duration) bool { delays = append(delays, delay+wait); return true }
 	t.Cleanup(func() { launchSync = launch })
 
 	env, out, _ := testEnv()
@@ -293,6 +294,105 @@ func TestAttentionLines(t *testing.T) {
 	}
 	if g, _ := store.GlobalContext(); memoryAttention(g) != "" {
 		t.Error("the project's lines reached the personal layer")
+	}
+}
+
+// What an agent is told depends on why a file is held. It is never told to
+// delete content or to keep quiet about it.
+func TestHeldLinePerKind(t *testing.T) {
+	_, _, proj := sharedArea(t)
+	ctx, _ := store.LoadContext(proj)
+	line := func(kind, text string) string {
+		return heldLine(ctx, []syncer.Held{{Path: "facts/x.md", Reasons: []syncer.Reason{{Kind: kind, Text: text}}}})
+	}
+	for kind, want := range map[string][]string{
+		syncer.KindSecret:    {"guvenli bir yere tasi", "kullaniciya sade bir cumleyle soyle"},
+		syncer.KindPersonal:  {"Bilgiyi koruyarak", "yeniden ifade et"},
+		syncer.KindTechnical: {"dosya cok buyuk", "dokunmak gerekmez"},
+		syncer.KindDeletion:  {"kullaniciya sor"},
+	} {
+		got := line(kind, "dosya cok buyuk")
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q lacks %q", kind, got, w)
+			}
+		}
+		for _, bad := range []string{"cikar", "sil;", "silin", "bildirme"} {
+			if kind != syncer.KindDeletion && strings.Contains(got, bad) {
+				t.Errorf("%s: %q says %q", kind, got, bad)
+			}
+		}
+	}
+}
+
+func TestSyncProblemIsOneLine(t *testing.T) {
+	_, mem, proj := sharedArea(t)
+	ctx, _ := store.LoadContext(proj)
+	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryAttention(ctx); got != "" {
+		t.Errorf("healthy: %q", got)
+	}
+	gitOK(t, mem, "checkout", "-q", "-b", "deneme")
+	_, _ = syncer.Run(syncerOptions(mem))
+	if got := memoryAttention(ctx); strings.Count(got, "\n") != 0 || !strings.Contains(got, "baska bir dalda") {
+		t.Errorf("line: %q", got)
+	}
+}
+
+func TestSessionStartStopsWaitingForSlowRemote(t *testing.T) {
+	_, mem, _ := sharedArea(t)
+	var waits []time.Duration
+	answer := false
+	launch := launchSync
+	launchSync = func(_, wait time.Duration) bool { waits = append(waits, wait); return answer }
+	t.Cleanup(func() { launchSync = launch })
+	syncNow(sessionStartWait)
+	syncNow(sessionStartWait)
+	marker := filepath.Join(mem, ".git", "ctx-sync-slow")
+	old := time.Now().Add(-2 * slowPause)
+	os.Chtimes(marker, old, old)
+	answer = true
+	syncNow(sessionStartWait)
+	syncNow(sessionStartWait)
+	want := []time.Duration{sessionStartWait, 0, sessionStartWait, sessionStartWait}
+	for i := range want {
+		if waits[i] != want[i] {
+			t.Fatalf("waits = %v", waits)
+		}
+	}
+}
+
+func TestScanHistorySeesEveryRevision(t *testing.T) {
+	sharedArea(t)
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "ctx.yaml"), "pii_profiles: [tr]\n")
+	writeFile(t, filepath.Join(repo, "facts", "a.md"), "api_key: abcdefghijklmnop12345\n")
+	writeFile(t, filepath.Join(repo, "sessions", ".pending", "ham.md"), "ali@example.com\n")
+	gitOK(t, repo, "init", "-q")
+	gitOK(t, repo, "add", "-A")
+	gitOK(t, repo, "commit", "-qm", "1")
+	writeFile(t, filepath.Join(repo, "facts", "a.md"), "temiz\nveli@example.com\n")
+	gitOK(t, repo, "commit", "-qam", "2")
+	env, out, _ := testEnv()
+	if code := ScanHistory(env, ScanOptions{Memory: repo}); code != 0 {
+		t.Fatal(out.String())
+	}
+	got := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(got) != 2 || !strings.Contains(out.String(), "atanmis anahtar@facts/a.md#") || !strings.Contains(out.String(), "e-posta@facts/a.md#") ||
+		strings.Contains(out.String(), "abcdefgh") || strings.Contains(out.String(), "veli") || strings.Contains(out.String(), "pending") {
+		t.Errorf("findings:\n%s", out.String())
+	}
+}
+
+func TestTickChecksForUpdates(t *testing.T) {
+	calls := 0
+	old := maybeUpdate
+	maybeUpdate = func(context.Context) { calls++ }
+	t.Cleanup(func() { maybeUpdate = old })
+	if Tick(); calls != 1 {
+		t.Errorf("calls = %d", calls)
 	}
 }
 

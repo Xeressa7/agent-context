@@ -3,11 +3,14 @@ package syncer
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 )
 
 // emptyGrace: a file that just became empty is probably being rewritten.
@@ -92,13 +95,10 @@ func (s *session) commitLocal() error {
 		known[e.oid] = true
 	}
 
-	type edit struct {
-		path string
-		version
-	}
 	var edits []edit
 	var contents [][]byte
-	hold := func(p string, reasons ...string) { s.held = append(s.held, Held{Path: p, Reasons: reasons}) }
+	hold := func(p string, reasons ...Reason) { s.held = append(s.held, Held{Path: p, Reasons: reasons}) }
+	technical := func(text string) Reason { return Reason{Kind: KindTechnical, Text: text} }
 	names := make([]string, 0, len(candidates))
 	for p := range candidates {
 		names = append(names, p)
@@ -107,14 +107,17 @@ func (s *session) commitLocal() error {
 	for _, p := range names {
 		h := head[p]
 		if strings.HasSuffix(p, "/") {
-			hold(strings.TrimSuffix(p, "/"), "ic ice git deposu")
+			hold(strings.TrimSuffix(p, "/"), technical("ic ice git deposu"))
+			continue
+		}
+		if unmanaged(h) {
 			continue
 		}
 		if untracked[p] && neverSync(p) {
 			continue
 		}
 		if !portable(p) {
-			hold(p, "dosya adi her isletim sisteminde gecerli degil")
+			hold(p, technical("dosya adi her isletim sisteminde gecerli degil"))
 			continue
 		}
 		info, statErr := os.Lstat(s.abs(p))
@@ -128,8 +131,17 @@ func (s *session) commitLocal() error {
 		if !info.Mode().IsRegular() {
 			continue
 		}
+		if actual := s.actualName(p); actual != p {
+			// The name on disk differs in case: p itself is gone, and what
+			// opens under it is another file, or p renamed on this computer.
+			edits = append(edits, edit{path: p})
+			if _, tracked := head[actual]; tracked {
+				continue
+			}
+			p, h = actual, entry{mode: h.mode}
+		}
 		if info.Size() > maxFile {
-			hold(p, "dosya cok buyuk")
+			hold(p, technical("dosya cok buyuk"))
 			continue
 		}
 		data, readErr := os.ReadFile(s.abs(p))
@@ -169,14 +181,14 @@ func (s *session) commitLocal() error {
 	for _, e := range edits {
 		if e.mode != "" {
 			if other, clash := taken[strings.ToLower(e.path)]; clash && other != e.path {
-				hold(e.path, "ayni ad baska harf buyuklugunde var: "+other)
+				hold(e.path, technical("ayni ad baska harf buyuklugunde var: "+other))
 				continue
 			}
 			taken[strings.ToLower(e.path)] = e.path
 		}
 		kept = append(kept, e)
 	}
-	edits = kept
+	edits = s.guardDeletions(kept, head)
 	for i := range edits {
 		if edits[i].mode != "" && edits[i].oid == "" {
 			contents = append(contents, edits[i].data)
@@ -202,15 +214,12 @@ func (s *session) commitLocal() error {
 		base, moved := s.bases[e.path]
 		from := base.entry()
 		if !moved {
-			from = h
-			if old, stale := s.staleOverwrite(e.path, h, e.version); stale {
-				from, moved = old, true
-			}
-		}
-		if !moved {
 			if e.entry != h {
+				// What an agent saved stays as saved. If it seems to have
+				// worked from an old copy, the version it missed is kept too.
 				changes[e.path] = e.entry
-				if copyPath, lost := s.droppedEntry(e.path, h, e.version); lost && head[copyPath].oid == "" {
+				if s.missedArrival(e.path, h, e.version) || s.droppedEntry(e.path, h, e.version) {
+					copyPath := conflictPath(e.path, h.oid)
 					changes[copyPath] = entry{mode: "100644", oid: h.oid}
 					onDisk[copyPath] = changes[copyPath]
 					s.needBase(copyPath, entry{})
@@ -248,13 +257,9 @@ func (s *session) commitLocal() error {
 	if err := s.saveBases(); err != nil {
 		return err
 	}
-	failed, err := s.applyAll(onDisk, func(p string) entry { return before[p] })
+	stuck, err := s.applyAll(onDisk, func(p string) entry { return before[p] })
 	if err != nil {
 		return err
-	}
-	stuck := map[string]bool{}
-	for _, p := range failed {
-		stuck[p] = true
 	}
 	if len(changes) > 0 {
 		id, err := s.commit(s.head, changes, s.message(""), s.head)
@@ -269,7 +274,7 @@ func (s *session) commitLocal() error {
 		s.step("committed")
 	}
 	for _, p := range settled {
-		if !stuck[p] {
+		if _, failed := stuck[p]; !failed {
 			s.dropBase(p)
 		}
 	}
@@ -294,59 +299,161 @@ func (s *session) message(note string) string {
 	return m
 }
 
-// staleOverwrite spots a whole-file rewrite made from a copy read before the
-// other computer's version arrived: none of what arrived is left in it. The
-// version before the arrival is then the edit's true base.
-func (s *session) staleOverwrite(p string, h entry, v version) (entry, bool) {
-	if h.oid == "" || v.absent() || v.oid == h.oid || appendOnly(p) {
-		return entry{}, false
+// edit is one file as an agent left it; a zero mode means it is gone.
+type edit struct {
+	path string
+	version
+}
+
+// unmanaged entries are links and submodules: they are neither written nor
+// taken for deleted notes.
+func unmanaged(e entry) bool { return e.mode == "120000" || e.mode == "160000" }
+
+// foldsCase: file names differing only in case open the same file here.
+var foldsCase = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+
+// actualName is p with its last component spelled as the folder lists it.
+func (s *session) actualName(p string) string {
+	if !foldsCase {
+		return p
+	}
+	dir, base := path.Split(p)
+	entries, err := os.ReadDir(s.abs(dir))
+	if err != nil {
+		return p
+	}
+	other := p
+	for _, e := range entries {
+		if e.Name() == base {
+			return p
+		}
+		if strings.EqualFold(e.Name(), base) {
+			other = dir + e.Name()
+		}
+	}
+	return other
+}
+
+const (
+	massDeletion      = 10 // notes
+	massDeletionShare = 30 // percent of the memory's notes
+)
+
+// guardDeletions keeps a wiped folder from emptying the other computers. The
+// deletions stay local until a person confirms them; moved files do not count.
+func (s *session) guardDeletions(edits []edit, head tree) []edit {
+	if s.opts.AllowDeletions {
+		return edits
+	}
+	alive := map[string]bool{}
+	gone := map[string]bool{}
+	for _, e := range edits {
+		if e.mode == "" {
+			gone[e.path] = true
+		} else {
+			alive[oidOf(e.data, s.head)] = true
+		}
+	}
+	isNote := func(p string) bool { return strings.HasSuffix(p, ".md") && !isConflictCopy(p) }
+	type count struct{ files, notes, lostFiles, lostNotes int }
+	counts := map[string]*count{}
+	for p, e := range head {
+		root := MemoryRoot(p)
+		c := counts[root]
+		if c == nil {
+			c = &count{}
+			counts[root] = c
+		}
+		c.files++
+		if isNote(p) {
+			c.notes++
+		}
+		if _, moved := s.bases[p]; gone[p] && !moved && !alive[e.oid] {
+			c.lostFiles++
+			if isNote(p) {
+				c.lostNotes++
+			}
+		}
+	}
+	held := map[string]bool{}
+	for root, c := range counts {
+		whole := root != "" && c.lostFiles > 0 && (c.lostFiles == c.files || (gone[root+brain.ProjectFile] && !alive[head[root+brain.ProjectFile].oid]))
+		if whole || (c.lostNotes >= massDeletion && c.lostNotes*100 > c.notes*massDeletionShare) {
+			held[root] = true
+			s.held = append(s.held, Held{Path: strings.TrimSuffix(root, "/"),
+				Reasons: []Reason{{Kind: KindDeletion, Text: fmt.Sprintf("%d not silinmis", c.lostNotes)}}})
+		}
+	}
+	if len(held) == 0 {
+		return edits
+	}
+	out := edits[:0]
+	for _, e := range edits {
+		if _, moved := s.bases[e.path]; e.mode == "" && !moved && held[MemoryRoot(e.path)] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// lineage counts how an edit relates to a change from old to new: how many of
+// the lines the change removed it still has, and how many added ones.
+func lineage(old, now, edited []byte) (removed, keepsRemoved, added, hasAdded int) {
+	a, b, mine := lineSet(old), lineSet(now), lineSet(edited)
+	counts := func(line string) bool { return line != "" && !strings.HasPrefix(line, "updated:") }
+	for line := range a {
+		if counts(line) && !b[line] {
+			removed++
+			if mine[line] {
+				keepsRemoved++
+			}
+		}
+	}
+	for line := range b {
+		if counts(line) && !a[line] {
+			added++
+			if mine[line] {
+				hasAdded++
+			}
+		}
+	}
+	return
+}
+
+// missedArrival: the edit still has lines the arrived version removed and
+// lacks those it added, so its author most likely never saw that version.
+// Lines that are merely missing prove nothing: they may be deleted on purpose.
+func (s *session) missedArrival(p string, h entry, v version) bool {
+	if h.oid == "" || v.absent() || appendOnly(p) || isProjectFile(p) {
+		return false
 	}
 	for i := len(s.arrivals) - 1; i >= 0; i-- {
 		a := s.arrivals[i]
 		if a.Path != p {
 			continue
 		}
-		if a.New != h.oid || s.now().Sub(a.At) > 30*time.Minute {
-			return entry{}, false
+		if a.New != h.oid || a.Old == "" {
+			return false
 		}
 		data, err := s.blobs([]string{a.Old, a.New})
 		if err != nil {
-			return entry{}, false
+			return false
 		}
-		old, mine := lineSet(data[a.Old]), lineSet(v.data)
-		arrived := 0
-		for line := range lineSet(data[a.New]) {
-			if len(line) < 12 || strings.HasPrefix(line, "updated:") || old[line] {
-				continue
-			}
-			arrived++
-			if mine[line] {
-				return entry{}, false
-			}
-		}
-		if arrived == 0 {
-			return entry{}, false
-		}
-		from := entry{mode: h.mode, oid: a.Old}
-		if a.Old == "" {
-			from = entry{}
-		}
-		return from, true
+		removed, keeps, _, has := lineage(data[a.Old], data[a.New], v.data)
+		return keeps > has && keeps*2 >= removed
 	}
-	return entry{}, false
+	return false
 }
 
 // droppedEntry: two sessions on this computer rewrite the same state file, and
 // the second one worked from an old copy.
-func (s *session) droppedEntry(p string, h entry, v version) (copyPath string, lost bool) {
+func (s *session) droppedEntry(p string, h entry, v version) bool {
 	if s.opts.Overwrites == nil || h.oid == "" || v.absent() || !strings.HasSuffix("/"+p, "/sessions/CURRENT.md") {
-		return "", false
+		return false
 	}
 	before, err := s.blob(h.oid)
-	if err != nil || !s.opts.Overwrites(before, v.data) {
-		return "", false
-	}
-	return conflictPath(p, h.oid), true
+	return err == nil && s.opts.Overwrites(before, v.data)
 }
 
 func lineSet(data []byte) map[string]bool {
@@ -356,5 +463,3 @@ func lineSet(data []byte) map[string]bool {
 	}
 	return out
 }
-
-func (h Held) String() string { return fmt.Sprintf("%s (%s)", h.Path, strings.Join(h.Reasons, ", ")) }

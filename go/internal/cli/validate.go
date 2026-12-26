@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,12 +37,6 @@ const defaultReviewDays = 90
 var (
 	mdLinkPattern   = regexp.MustCompile(`\[[^\]]*\]\(([^)#]+?)(?:#[^)]*)?\)`)
 	wikiLinkPattern = regexp.MustCompile(`\[\[([^\]|]+)`)
-
-	// An ASSIGNED secret. The name alone is NOT a finding — SPEC.md's own
-	// recommended shape ("wants ADMIN_SECRET, the value lives outside") is
-	// legitimate and must not trip the gate.
-	secretPattern = regexp.MustCompile(
-		`(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)['"]?\s*[:=]\s*['"]?([A-Za-z0-9+/=_.-]{16,})`)
 )
 
 func taskArchived(fm map[string]string) bool {
@@ -468,8 +463,8 @@ func Check(memory string, full bool) ([]Finding, error) {
 		}
 
 		if full {
-			for _, m := range secretPattern.FindAllStringSubmatch(n.Text, -1) {
-				add("hata", "deger atanmis gizli anahtar gorunumu: "+m[1]+"=***")
+			for _, h := range findSecrets(n.Text) {
+				add("hata", "gizli anahtar gorunumu: "+h.rule)
 			}
 			for _, p := range patterns {
 				if p.match(n.Text) {
@@ -514,11 +509,11 @@ func stateFileSweep(memory string, patterns []piiPattern) []Finding {
 		if err != nil {
 			continue
 		}
-		text := string(raw)
+		text, _ := decodeText(raw)
 		rel, _ := filepath.Rel(memory, f)
 		rel = filepath.ToSlash(rel)
-		for _, m := range secretPattern.FindAllStringSubmatch(text, -1) {
-			out = append(out, Finding{"hata", rel, "deger atanmis gizli anahtar gorunumu: " + m[1] + "=***"})
+		for _, h := range findSecrets(text) {
+			out = append(out, Finding{"hata", rel, "gizli anahtar gorunumu: " + h.rule})
 		}
 		for _, p := range patterns {
 			if p.match(text) {
@@ -548,12 +543,17 @@ type piiPattern struct {
 	verify     func(string) bool // nil means format alone decides
 }
 
-func (p piiPattern) match(text string) bool {
+func (p piiPattern) match(text string) bool { return len(p.scan(text, 1)) > 0 }
+
+// find returns every distinct value.
+func (p piiPattern) find(text string) []string { return p.scan(text, 0) }
+
+func (p piiPattern) scan(text string, limit int) (out []string) {
 	offset := 0
 	for offset <= len(text) {
 		loc := p.re.FindStringIndex(text[offset:])
 		if loc == nil {
-			return false
+			return out
 		}
 		start, end := offset+loc[0], offset+loc[1]
 		hit := text[start:end]
@@ -575,11 +575,18 @@ func (p piiPattern) match(text string) bool {
 			}
 		}
 		if p.verify == nil || p.verify(hit) {
-			return true
+			if !slices.Contains(out, hit) {
+				out = append(out, hit)
+			}
+			if limit > 0 && len(out) >= limit {
+				return out
+			}
+			offset = max(end, start+1)
+			continue
 		}
 		offset = start + 1
 	}
-	return false
+	return out
 }
 
 var universalPII = []piiPattern{

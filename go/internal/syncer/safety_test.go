@@ -232,25 +232,6 @@ func TestSameProjectCreatedTwice(t *testing.T) {
 	}
 }
 
-// The same project got another folder name because the first was taken there.
-func TestSameProjectUnderTwoNames(t *testing.T) {
-	t.Parallel()
-	bare := newRemote(t, nil)
-	a, b := newClone(t, bare, "a"), newClone(t, bare, "b")
-	a.write("projects/tool/project.yaml", fmt.Sprintf(identity, "github.com/me/tool"))
-	a.write("projects/tool/facts/a.md", "note from a\n")
-	b.write("projects/me-tool/project.yaml", fmt.Sprintf(identity, "github.com/me/tool, github.com/me/part"))
-	b.write("projects/me-tool/facts/b.md", "note from b\n")
-	converge(a, b)
-	assertSame(t, a, b)
-	if !strings.Contains(a.read("projects/tool/facts/b.md"), "note from b") || !strings.Contains(a.read("projects/tool/facts/a.md"), "note from a") {
-		t.Errorf("not one folder:\n%s", a.all())
-	}
-	if !strings.Contains(a.read("projects/tool/project.yaml"), "[github.com/me/part, github.com/me/tool]") {
-		t.Errorf("remotes: %s", a.read("projects/tool/project.yaml"))
-	}
-}
-
 // Different projects that happen to share a repository name stay apart.
 func TestDifferentProjectsUnderOneName(t *testing.T) {
 	t.Parallel()
@@ -262,7 +243,7 @@ func TestDifferentProjectsUnderOneName(t *testing.T) {
 	b.write("projects/tool/facts/n.md", "note from b\n")
 	converge(a, b)
 	assertSame(t, a, b)
-	if a.read("projects/tool/facts/n.md") != "note from a\n" || a.read("projects/work-tool/facts/n.md") != "note from b\n" {
+	if a.read("projects/me-tool/facts/n.md") != "note from a\n" || a.read("projects/work-tool/facts/n.md") != "note from b\n" {
 		t.Errorf("projects were mixed:\n%s", a.all())
 	}
 }

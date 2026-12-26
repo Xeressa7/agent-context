@@ -2,6 +2,8 @@ package syncer
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -13,15 +15,15 @@ var replaceFileW = syscall.NewLazyDLL("kernel32.dll").NewProc("ReplaceFileW")
 // landed a moment ago is moved, never destroyed.
 func exchange(slot, path string) error {
 	backup := slot + ".old"
-	p, err := syscall.UTF16PtrFromString(path)
+	p, err := syscall.UTF16PtrFromString(longPath(path))
 	if err != nil {
 		return err
 	}
-	s, err := syscall.UTF16PtrFromString(slot)
+	s, err := syscall.UTF16PtrFromString(longPath(slot))
 	if err != nil {
 		return err
 	}
-	b, err := syscall.UTF16PtrFromString(backup)
+	b, err := syscall.UTF16PtrFromString(longPath(backup))
 	if err != nil {
 		return err
 	}
@@ -41,13 +43,22 @@ func exchange(slot, path string) error {
 
 // moveNoReplace fails when the destination exists.
 func moveNoReplace(from, to string) error {
-	f, err := syscall.UTF16PtrFromString(from)
+	f, err := syscall.UTF16PtrFromString(longPath(from))
 	if err != nil {
 		return err
 	}
-	t, err := syscall.UTF16PtrFromString(to)
+	t, err := syscall.UTF16PtrFromString(longPath(to))
 	if err != nil {
 		return err
 	}
 	return syscall.MoveFile(f, t)
+}
+
+// longPath lifts the 260-character limit for direct system calls; the os
+// package does the same for its own.
+func longPath(p string) string {
+	if len(p) < 240 || strings.HasPrefix(p, `\\`) || !filepath.IsAbs(p) {
+		return p
+	}
+	return `\\?\` + filepath.Clean(p)
 }

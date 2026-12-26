@@ -23,10 +23,19 @@ type world struct {
 	t       *testing.T
 	rng     *rand.Rand
 	seed    int64
+	bare    string
 	clones  []*clone
 	next    int
-	alive   map[string]string // token → who wrote it, where
+	alive   map[string]string          // token → who wrote it, where
+	dead    map[string]removal         // token → who deleted it while nobody else was changing it
+	seen    map[*clone]map[string]bool // every version of a file a clone ever held
+	fresh   map[string]bool            // during a sync: tokens nobody can have read yet
 	history []string
+}
+
+type removal struct {
+	by         *clone
+	path, what string
 }
 
 func (w *world) token(c *clone, what string) string {
@@ -40,11 +49,91 @@ func (w *world) log(format string, a ...any) {
 	w.history = append(w.history, fmt.Sprintf(format, a...))
 }
 
-// retire forgets the tokens in text that are absent from what replaced it.
-func (w *world) retire(before, after string) {
-	for _, tok := range tokenPattern.FindAllString(before, -1) {
-		if !regexp.MustCompile(tok + `\b`).MatchString(after) {
-			delete(w.alive, tok)
+func tokens(text string) map[string]bool {
+	out := map[string]bool{}
+	for _, tok := range tokenPattern.FindAllString(text, -1) {
+		out[tok] = true
+	}
+	return out
+}
+
+// retire records a deliberate removal from file p. The token must stay away for
+// good when everybody else, the remote included, holds it only in that file and
+// in a version this clone has seen; if not, somebody changed or moved it at the
+// same time and either outcome is fine.
+func (w *world) retire(c *clone, p, before, after string) {
+	w.look(c)
+	kept := tokens(after)
+	elsewhere := map[string]bool{}
+	places := []map[string]string{c.files(), w.remoteFiles()}
+	for _, other := range w.clones {
+		if other != c {
+			places = append(places, other.files())
+		}
+	}
+	for i, files := range places {
+		for path, text := range files {
+			if path == p {
+				if i == 0 || w.seen[c][text] {
+					continue
+				}
+				text += before // the same file is being changed elsewhere
+			}
+			for tok := range tokens(text) {
+				elsewhere[tok] = true
+			}
+		}
+	}
+	for tok := range tokens(before) {
+		if kept[tok] {
+			continue
+		}
+		who := w.alive[tok]
+		delete(w.alive, tok)
+		if !w.fresh[tok] && !elsewhere[tok] {
+			w.dead[tok] = removal{c, p, c.name + " removed it, written by " + who}
+		}
+	}
+}
+
+func (w *world) remoteFiles() map[string]string {
+	out := map[string]string{}
+	if w.bare == "" {
+		return out
+	}
+	r := &repo{dir: w.bare, gitDir: w.bare}
+	files, err := r.tree("master")
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var oids []string
+	for _, e := range files {
+		oids = append(oids, e.oid)
+	}
+	data, err := r.blobs(oids)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for p, e := range files {
+		out[p] = string(data[e.oid])
+	}
+	return out
+}
+
+func (w *world) look(c *clone) {
+	for _, text := range c.files() {
+		w.seen[c][text] = true
+	}
+}
+
+// touch: a clone that has not heard of a removal changes the same text.
+func (w *world) touch(c *clone, p, before string) {
+	for tok := range tokens(before) {
+		delete(w.dead, tok)
+	}
+	for tok, d := range w.dead {
+		if d.path == p && d.by != c { // it may be writing over an older version
+			delete(w.dead, tok)
 		}
 	}
 }
@@ -61,6 +150,7 @@ func (w *world) notes(c *clone) []string {
 }
 
 func (w *world) act(c *clone) {
+	defer w.look(c)
 	log := "projects/p/sessions/capture-log.jsonl"
 	notes := w.notes(c)
 	pick := func() string {
@@ -74,7 +164,9 @@ func (w *world) act(c *clone) {
 		p := fmt.Sprintf("projects/p/facts/not-%d.md", w.rng.Intn(5))
 		tok := w.token(c, "new "+p)
 		text := note(tok, "line "+tok+"\n\nshared slot\n")
+		w.touch(c, p, "")
 		if old := c.read(p); !strings.HasSuffix(old, "missing>") {
+			w.touch(c, p, old)
 			text = old + "\nmore " + tok + "\n"
 		}
 		c.write(p, text)
@@ -86,12 +178,14 @@ func (w *world) act(c *clone) {
 		tok := w.token(c, "line in "+p)
 		lines[len(lines)-1] = "slot now holds the value " + tok
 		after := strings.Join(lines, "\n") + "\n"
-		w.retire(before, after)
+		w.retire(c, p, before, after)
+		w.touch(c, p, after)
 		c.write(p, after)
 		w.log("%s replaces last line of %s with %s", c.name, p, tok)
 	case n < 7: // append
 		p := pick()
 		tok := w.token(c, "append "+p)
+		w.touch(c, p, c.read(p))
 		c.write(p, c.read(p)+"\nappended "+tok+"\n")
 		w.log("%s appends %s to %s", c.name, tok, p)
 	case n < 9: // append-only log
@@ -104,7 +198,7 @@ func (w *world) act(c *clone) {
 		w.log("%s logs %s", c.name, tok)
 	case n == 9: // delete
 		p := pick()
-		w.retire(c.read(p), "")
+		w.retire(c, p, c.read(p), "")
 		os.Remove(c.path(p))
 		w.log("%s deletes %s", c.name, p)
 	case n == 10: // rename
@@ -112,6 +206,8 @@ func (w *world) act(c *clone) {
 		to := fmt.Sprintf("facts/moved-%d.md", w.rng.Intn(4))
 		if _, err := os.Stat(c.path(to)); err != nil {
 			os.MkdirAll(filepath.Dir(c.path(to)), 0o755)
+			w.touch(c, p, c.read(p))
+			w.touch(c, to, "")
 			if os.Rename(c.path(p), c.path(to)) == nil {
 				w.log("%s renames %s to %s", c.name, p, to)
 			}
@@ -123,6 +219,7 @@ func (w *world) act(c *clone) {
 			if strings.HasSuffix(main, "missing>") {
 				main = ""
 			}
+			w.touch(c, k.Original, main+c.read(k.Copy))
 			c.write(k.Original, main+"\nreconciled\n"+c.read(k.Copy))
 			os.Remove(c.path(k.Copy))
 			w.log("%s reconciles %s", c.name, k.Copy)
@@ -142,9 +239,13 @@ func (c *clone) setOffline(off bool) {
 
 func simulate(t *testing.T, seed int64, turns int) {
 	bare := newRemote(t, map[string]string{"facts/seed.md": note("Seed", "body\n")})
-	w := &world{t: t, rng: rand.New(rand.NewSource(seed)), seed: seed, alive: map[string]string{}}
+	w := &world{t: t, bare: bare, rng: rand.New(rand.NewSource(seed)), seed: seed, alive: map[string]string{},
+		dead: map[string]removal{}, seen: map[*clone]map[string]bool{}}
 	for _, name := range []string{"win", "linux-1", "linux-2"} {
-		w.clones = append(w.clones, newClone(t, bare, name))
+		c := newClone(t, bare, name)
+		w.clones = append(w.clones, c)
+		w.seen[c] = map[string]bool{}
+		w.look(c)
 	}
 	offline := map[*clone]bool{}
 	for i := 0; i < turns; i++ {
@@ -165,10 +266,17 @@ func simulate(t *testing.T, seed int64, turns int) {
 		case 1:
 			at := 1 + w.rng.Intn(14)
 			seen := 0
+			had := tokens(c.all())
 			c.step = func(name string) {
 				if seen++; seen == at {
 					w.log("%s during %s:", c.name, name)
+					// Lines that arrived a moment ago cannot have been read.
+					w.fresh = map[string]bool{}
+					for tok := range tokens(c.all()) {
+						w.fresh[tok] = !had[tok]
+					}
 					w.act(c)
+					w.fresh = nil
 				}
 			}
 			c.sync()
@@ -177,6 +285,9 @@ func simulate(t *testing.T, seed int64, turns int) {
 		default:
 			c.sync()
 			w.log("%s sync", c.name)
+		}
+		if tok := os.Getenv("SIM_TOKEN"); tok != "" { // where is it after each turn
+			w.log("  %s: here %v, remote %v", tok, holders(c.files(), tok), holders(w.remoteFiles(), tok))
 		}
 	}
 	for _, c := range w.clones {
@@ -194,6 +305,16 @@ func simulate(t *testing.T, seed int64, turns int) {
 	for tok, who := range w.alive {
 		if !present[tok] {
 			t.Errorf("seed %d: lost %s (%s)", seed, tok, who)
+		}
+	}
+	for p, text := range w.clones[0].files() {
+		if isConflictCopy(p) {
+			continue
+		}
+		for tok := range tokens(text) {
+			if who := w.dead[tok].what; who != "" {
+				t.Errorf("seed %d: %s came back in %s (%s)", seed, tok, p, who)
+			}
 		}
 	}
 	if len(w.alive) == 0 {
@@ -216,6 +337,80 @@ func TestSimulation(t *testing.T) {
 		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
 			t.Parallel()
 			simulate(t, seed, turns)
+		})
+	}
+}
+
+func holders(files map[string]string, tok string) (out []string) {
+	for p, text := range files {
+		if tokens(text)[tok] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Computers used one after the other behave like a single one: same files, no
+// copies, nothing back that was deleted.
+func TestTurnTakingEqualsOneComputer(t *testing.T) {
+	seeds, turns := 20, 25
+	if sampled() {
+		seeds, turns = 1, 8
+	}
+	if n, err := strconv.Atoi(os.Getenv("SYNC_SIM_SEEDS")); err == nil {
+		seeds = n
+	}
+	for seed := int64(1); seed <= int64(seeds); seed++ {
+		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
+			t.Parallel()
+			seedFiles := map[string]string{"facts/seed.md": note("Seed", "body\n"),
+				"sessions/CURRENT.md": "# Current\n\n## Tur 1\n\n- Durum: test edildi\n- is bir\n"}
+			bare := newRemote(t, seedFiles)
+			rng := rand.New(rand.NewSource(seed))
+			one := newClone(t, bare, "one")
+			clones := []*clone{newClone(t, bare, "a"), newClone(t, bare, "b"), newClone(t, bare, "c")}
+			w := &world{t: t, seed: seed, alive: map[string]string{}, dead: map[string]removal{}, seen: map[*clone]map[string]bool{}}
+			for _, c := range append(clones, one) {
+				w.seen[c] = map[string]bool{}
+			}
+			for i := 2; i < turns; i++ {
+				c := clones[rng.Intn(len(clones))]
+				c.sync()
+				if i%2 == 0 { // the session file: newest entry on top, two kept
+					entry := fmt.Sprintf("## Tur %d\n\n- Durum: %s\n- is %d\n", i, []string{"test edildi", "push edildi"}[rng.Intn(2)], i)
+					for _, x := range []*clone{c, one} {
+						_, old, _ := strings.Cut(x.read("sessions/CURRENT.md"), "## ")
+						parts := strings.SplitN("## "+old, "\n## ", 3)
+						x.write("sessions/CURRENT.md", "# Current\n\n"+entry+"\n"+strings.TrimRight(parts[0], "\n")+"\n")
+					}
+				} else { // the same random action on both sides
+					action, next := rng.Int63(), w.next
+					for _, x := range []*clone{c, one} {
+						w.rng, w.next = rand.New(rand.NewSource(action)), next
+						w.act(x)
+					}
+				}
+				c.sync()
+			}
+			converge(clones...)
+			assertSame(t, clones...)
+			got, want := clones[0].files(), one.files()
+			for p := range got {
+				if isConflictCopy(p) {
+					t.Errorf("seed %d: copy %s", seed, p)
+				}
+			}
+			delete(got, ".gitignore")
+			delete(got, ".gitattributes")
+			for p, text := range want {
+				if got[p] != text {
+					t.Errorf("seed %d: %s differs from one computer:\n%q\n%q", seed, p, got[p], text)
+				}
+				delete(got, p)
+			}
+			for p := range got {
+				t.Errorf("seed %d: extra %s", seed, p)
+			}
 		})
 	}
 }

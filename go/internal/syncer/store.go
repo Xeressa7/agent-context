@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -11,21 +13,64 @@ import (
 // clone and must never be synced.
 const workDirName = "ctx-sync"
 
+// Kinds of reasons; what an agent should do differs per kind.
+const (
+	KindSecret    = "secret"
+	KindPersonal  = "personal"
+	KindTechnical = "technical" // the content is fine, the file is not
+	KindDeletion  = "deletion"  // Path is a memory folder ("" for the personal one)
+)
+
+// Reason is why something stayed on this computer.
+type Reason struct {
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
+
 // Held is a file kept out of the shared repository, with the reasons.
 type Held struct {
 	Path    string   `json:"path"`
-	Reasons []string `json:"reasons"`
+	Reasons []Reason `json:"reasons"`
 }
+
+// Kind is the most serious of the reasons.
+func (h Held) Kind() string {
+	for _, kind := range []string{KindSecret, KindPersonal, KindDeletion} {
+		for _, r := range h.Reasons {
+			if r.Kind == kind {
+				return kind
+			}
+		}
+	}
+	return KindTechnical
+}
+
+// Why joins the distinct reasons for display.
+func (h Held) Why() string {
+	var out []string
+	for _, r := range h.Reasons {
+		if !slices.Contains(out, r.Text) {
+			out = append(out, r.Text)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func (h Held) String() string { return h.Path + " (" + h.Why() + ")" }
 
 // Status is the outcome of the last runs, for the health check and hooks.
 type Status struct {
-	LastTry  time.Time `json:"last_try"`
-	LastOK   time.Time `json:"last_ok"` // last time both directions completed
-	Problem  string    `json:"problem,omitempty"`
-	Offline  bool      `json:"offline,omitempty"`
-	Unpushed int       `json:"unpushed"`
-	Held     []Held    `json:"held,omitempty"`
-	LastGC   time.Time `json:"last_gc,omitempty"`
+	LastTry time.Time `json:"last_try"`
+	LastOK  time.Time `json:"last_ok"` // last time both directions completed
+	Problem string    `json:"problem,omitempty"`
+	Kind    string    `json:"kind,omitempty"`
+	// FailingSince is when runs stopped succeeding, zero while they do.
+	FailingSince time.Time `json:"failing_since,omitzero"`
+	Behind       bool      `json:"behind,omitempty"` // the remote has more
+	Offline      bool      `json:"offline,omitempty"`
+	Unpushed     int       `json:"unpushed"`
+	Held         []Held    `json:"held,omitempty"`
+	LastGC       time.Time `json:"last_gc,omitzero"`
 }
 
 // Arrival is one change that came from another computer.

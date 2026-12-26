@@ -31,8 +31,8 @@ func TestNormalizeRemote(t *testing.T) {
 			t.Errorf("%q = %q, want %q", raw, got, want)
 		}
 	}
-	if got := recordable([]string{"10.0.0.2/me/repo", "github.com/me/repo", "box/me/repo"}); len(got) != 1 {
-		t.Errorf("recordable = %v", got)
+	if shareable("10.0.0.2/me/repo") || shareable("box/me/repo") || !shareable("github.com/me/repo") {
+		t.Error("shareable")
 	}
 }
 
@@ -146,6 +146,8 @@ func TestEnterThroughLink(t *testing.T) {
 	}
 }
 
+// A repository inside a known project uses the parent's memory by position;
+// nothing is written down, so the same clone elsewhere is a stranger.
 func TestNestedRepositories(t *testing.T) {
 	m := newMachine(t)
 	m.known("app", "github.com/me/app")
@@ -154,25 +156,50 @@ func TestNestedRepositories(t *testing.T) {
 	server := m.repo("app/server", "git@github.com:me/app-server.git")
 	vendor := m.repo("app/vendor/lib", "https://github.com/someone/lib")
 	other := m.repo("app/other", "https://github.com/me/other")
-
+	before, _ := os.ReadFile(filepath.Join(m.brain, "projects/app/project.yaml"))
 	if m.find(server) != "app" || m.find(vendor) != "app" || m.find(other) != "other" || m.find(parent) != "app" {
 		t.Errorf("server=%q vendor=%q other=%q", m.find(server), m.find(vendor), m.find(other))
 	}
-	if got := m.remotesOf("app"); got != "github.com/me/app github.com/me/app-server" {
-		t.Errorf("remotes = %q", got)
+	if after, _ := os.ReadFile(filepath.Join(m.brain, "projects/app/project.yaml")); string(after) != string(before) {
+		t.Errorf("recorded: %s", after)
 	}
-	file := filepath.Join(m.brain, "projects/app/project.yaml")
-	before, _ := os.Stat(file)
-	m.find(server)
-	if after, _ := os.Stat(file); !after.ModTime().Equal(before.ModTime()) {
-		t.Error("rewritten without a change")
+	clone := m.repo("elsewhere/srv", "https://github.com/me/app-server")
+	if got := m.find(clone); got != "" {
+		t.Errorf("claimed by %q", got)
 	}
-	// A clone of the part, somewhere else.
-	if got := m.find(m.repo("elsewhere/srv", "https://github.com/me/app-server")); got != "app" {
-		t.Errorf("clone elsewhere: %q", got)
+	// Until a person says so.
+	if _, err := AddRemote(m.brain, "app", "git@github.com:me/app-server.git"); err != nil {
+		t.Fatal(err)
 	}
-	if got := m.find(m.repo("elsewhere/lib", "https://github.com/someone/lib")); got != "" {
-		t.Errorf("third-party clone was claimed by %q", got)
+	if got := m.find(clone); got != "app" || m.remotesOf("app") != "github.com/me/app github.com/me/app-server" {
+		t.Errorf("%q %q", got, m.remotesOf("app"))
+	}
+	for id, raw := range map[string]string{"other": "https://github.com/me/app-server", "app": "/home/me/x"} {
+		if _, err := AddRemote(m.brain, id, raw); err == nil {
+			t.Errorf("%s accepted %s", id, raw)
+		}
+	}
+}
+
+// Only `origin` says whose project a checkout is.
+func TestOtherRemotesAndNamesDoNotBind(t *testing.T) {
+	m := newMachine(t)
+	m.known("tool", "github.com/orig/tool")
+	fork := m.repo("tool", "https://github.com/me/tool")
+	m.git(fork, "remote", "add", "upstream", "https://github.com/orig/tool")
+	if got := m.find(fork); got != "" {
+		t.Errorf("bound to %q by the upstream or the folder name", got)
+	}
+	p, _, err := Ensure(m.brain, fork, "tool")
+	if err != nil || p.ID != "me-tool" || strings.Join(p.Remotes, " ") != "github.com/me/tool" {
+		t.Errorf("%+v %v", p, err)
+	}
+	// Another repository cloned to a path that once had no origin.
+	local := m.repo("x", "")
+	q, _, _ := Ensure(m.brain, local, "")
+	m.git(local, "remote", "add", "origin", "https://github.com/me/else")
+	if got := m.find(local); got == q.ID {
+		t.Error("a remembered path beat the origin")
 	}
 }
 
@@ -189,9 +216,49 @@ func TestWorktreeAndSubmodule(t *testing.T) {
 	src := m.repo("src", "")
 	m.git(src, "commit", "-q", "--allow-empty", "-m", "x")
 	m.git(app, "submodule", "add", "-q", filepath.ToSlash(src), "part")
+	if got := m.find(filepath.Join(app, "part")); got != "app" {
+		t.Errorf("submodule: %q", got)
+	}
+	m.known("part", "github.com/me/part")
 	m.git(filepath.Join(app, "part"), "remote", "set-url", "origin", "https://github.com/me/part.git")
-	if got := m.find(filepath.Join(app, "part")); got != "app" || !strings.Contains(m.remotesOf("app"), "github.com/me/part") {
-		t.Errorf("submodule: %q %q", got, m.remotesOf("app"))
+	if got := m.find(filepath.Join(app, "part")); got != "part" {
+		t.Errorf("submodule with a project of its own: %q", got)
+	}
+}
+
+// The folder was renamed by a merge; the link follows it.
+func TestLinkFollowsRenamedFolder(t *testing.T) {
+	m := newMachine(t)
+	root := m.repo("app", "https://github.com/me/app")
+	m.known("app", "github.com/me/app")
+	p, _ := Find(m.brain, root, "")
+	link := filepath.Join(root, ".memory")
+	if err := Link(p, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, leftover := range []bool{false, true} {
+		if err := os.Rename(p.Dir, filepath.Join(m.brain, ProjectsDir, "me-app")); err != nil {
+			t.Fatal(err)
+		}
+		if leftover { // somebody else's project now has the old name
+			m.known("app", "github.com/work/app")
+		}
+		RepointAll(m.brain, ".memory")
+		if !SameDir(link, filepath.Join(m.brain, ProjectsDir, "me-app")) {
+			t.Errorf("leftover=%v: link leads to %s", leftover, Physical(link))
+		}
+		os.RemoveAll(filepath.Join(m.brain, ProjectsDir, "app"))
+		os.Rename(filepath.Join(m.brain, ProjectsDir, "me-app"), p.Dir)
+		RepointAll(m.brain, ".memory")
+	}
+	elsewhere := filepath.Join(m.repo("app2", "https://github.com/me/app"), ".memory")
+	target := filepath.Join(m.home, "baska")
+	os.MkdirAll(target, 0o755)
+	makeLink(target, elsewhere)
+	m.find(filepath.Dir(elsewhere))
+	RepointAll(m.brain, ".memory")
+	if !SameDir(elsewhere, target) {
+		t.Error("a foreign link was changed")
 	}
 }
 
