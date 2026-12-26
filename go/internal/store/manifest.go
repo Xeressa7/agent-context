@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/core"
 )
 
@@ -169,6 +170,8 @@ type Context struct {
 	// Personal is `kind: personal` on the memory: no code to go stale
 	// against, no consumers, no scope, no code-dirtiness capture gate.
 	Personal bool
+	// Root is the project's checkout when there is no manifest.
+	Root string
 }
 
 // LoadContext resolves the PRIMARY layer for a starting directory ("" means
@@ -206,6 +209,14 @@ func loadProject(start string) (Context, error) {
 		start = wd
 	}
 	path := FindManifest(start)
+	stopAt := ""
+	if path != "" {
+		stopAt = filepath.Dir(path)
+	}
+	// A checkout nested below the manifest may have its own memory.
+	if p, ok := brain.Find(GlobalMemory(), start, stopAt); ok {
+		return brainContext(p), nil
+	}
 	if path == "" {
 		return Context{}, noManifestError{fmt.Sprintf("%s bulunamadi (%s'den yukari arandi)", ManifestName, start)}
 	}
@@ -217,7 +228,8 @@ func loadProject(start string) (Context, error) {
 	if rel == "" {
 		return Context{}, fmt.Errorf("%s icinde memory_path yok", path)
 	}
-	memory := MemoryPathFor(path, rel)
+	memory := ManifestMemory(path, data)
+	brain.AdoptNested(GlobalMemory(), start, stopAt, memory)
 	if g, ok := GlobalContext(); ok && samePath(g.MemoryPath, memory) {
 		// Aynı hafıza iki farklı yazımla gösterilebilir (symlink vs gerçek
 		// dizin); manifestin çözdüğü yolu koru ki tarama kökü doğru olsun.

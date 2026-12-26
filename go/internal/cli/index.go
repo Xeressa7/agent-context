@@ -325,7 +325,7 @@ func consumerManifests(ctx store.Context) ([]string, []string) {
 		return out, problems // a personal memory has no consumer repos
 	}
 	for _, rel := range store.MemoryConfig(ctx.MemoryPath).List("consumers") {
-		add(filepath.Join(ctx.MemoryPath, filepath.FromSlash(rel), store.ManifestName))
+		add(filepath.Join(ctx.ConsumerBase(), filepath.FromSlash(rel), store.ManifestName))
 	}
 	return out, problems
 }
@@ -340,11 +340,10 @@ func consumerContext(manifestPath string) (store.Context, error) {
 	if err != nil {
 		return store.Context{}, err
 	}
-	rel := data.Str("memory_path")
-	if rel == "" {
+	if data.Str("memory_path") == "" {
 		return store.Context{}, errNoMemoryPath
 	}
-	memory := store.MemoryPathFor(manifestPath, rel)
+	memory := store.ManifestMemory(manifestPath, data)
 	return store.Context{ManifestPath: manifestPath, Data: data, MemoryPath: memory,
 		Layer: store.LayerProject, Personal: store.IsPersonal(memory)}, nil
 }

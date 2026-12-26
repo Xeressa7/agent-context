@@ -13,6 +13,11 @@ repoda (hafıza reposu dahil) commit atılmaz — dosyalar hazırlanır, `git st
 gösterilir, karar kullanıcınındır. Remote push ayrıca PII taraması kapanmadan
 gündeme bile gelmez.
 
+**Tek istisna ortak hafızanın kendisidir** (`~/.memory`, uzak deposunu kullanıcı
+bir kez tanımlamışsa): `ctx sync` onu arka planda commit'ler ve gönderir; PII/secret
+taraması her dosyada gönderimden önce koşar. Bkz. "Ortak hafıza". Kod depoları için
+kural değişmez.
+
 ## Geçerlilik: iki bağımsız eksen
 
 | alan | değerler | anlamı |
@@ -602,6 +607,44 @@ katmanda geçerlidir.
 
 **Eski yedek düzen:** genel hafızayı gösteren bir `context.yaml` (ör. `~/context.yaml`)
 genel katman olarak çözülür ve `ctx doctor` silinebilir diye uyarır.
+
+## Ortak hafıza — tek depo, birden çok proje ve bilgisayar
+
+`~/.memory` tek özel depodur: kökü kişisel katman, `projects/<id>/` her biri tam bir
+proje hafızasıdır. Kişisel katman `projects/`'i not saymaz.
+
+**Kimlik uzak depodur**, klasör adı ya da yol değil. `projects/<id>/project.yaml`
+`name` ve normalize `remotes` (host/sahip/depo; kimlik bilgisi ve makine yolu asla)
+taşır. Projesi bilinen bir depoya iç içe duran, aynı sahibin deposu kullanıldıkça listeye
+eklenir; başkasının deposu eklenmez. Makineye özgü yollar
+`${XDG_DATA_HOME:-~/.local/share}/agent-memory/state/` altındadır.
+
+**Çözümleme:** en yakın `context.yaml`; hafıza klasörü bu makinede yoksa ve proje
+biliniyorsa `<proje>/.memory` bağı kurulur (Windows: junction) ve `.git/info/exclude`'a
+`/.memory` yazılır — var olan klasör ya da bağ değiştirilmez. `context.yaml` yoksa git
+deposunun uzak adresi eşlenir, projeye hiçbir şey yazılmaz. Bilinmeyen projeye klasör ilk
+notla açılır (`ctx project` elle açar). `$HOME`, geçici dizinler ve git olmayan
+klasörler kişisel katmandadır.
+
+**`ctx sync`:** commit → fetch → birleştir → gönder. Çalışma ağacında aynı anda ajanlar
+yazdığı için git'in checkout'u kullanılmaz: birleştirme nesne deposunda hesaplanır, her
+dosya yalnız beklenen içeriği taşıyorsa atomik takasla değişir. Araya giren düzenleme
+yerinde kalır ve sonraki turda üç yönlü birleşir. Zorla gönderme, `reset --hard`, `clean`
+yoktur.
+
+- **Çakışma:** `capture-log.jsonl` ve `profil/Son-Oturum.md` iki tarafı da alır. Diğer
+  dosyalarda yeni olan yerinde kalır, öteki sürüm tam olarak
+  `.conflicts/<yol>.<özet>.md` olur (aranmaz, haritaya girmez); sonraki oturum tek
+  satırla uzlaştırmaya çağrılır. Silme değişikliğe yenilir.
+- **Tarama:** bulgu taşıyan dosya bu makinede commit'siz kalır, gerisi gider. Elle atılmış
+  commit, merge ya da yeniden adlandırma da gönderimden önce taranır.
+- **Tetikler:** oturum başı (en çok 5 sn beklenir), not yazımı, oturum sonu ve
+  `ctx schedule install` ile iki dakikada bir. `CTX_SYNC=off` kapatır.
+- Oturum sürerken başka makineden gelen değişiklik bir sonraki mesajda tek satırla
+  söylenir.
+- Bekleyen ve tutulan dosyalar, uzlaşmamış kopyalar ve bağ durumu `ctx doctor`'dadır.
+
+Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır.
 
 ## Davranış sözleşmesi
 

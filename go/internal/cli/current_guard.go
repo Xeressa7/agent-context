@@ -6,6 +6,9 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+
+	"github.com/Xeressa7/agent-context/go/internal/brain"
+	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
 // sessions/CURRENT.md is written by hand by every session, and parallel
@@ -172,17 +175,20 @@ func currentTourFindings(memory string) []Finding {
 	if v := strings.TrimSpace(os.Getenv(currentPruneEnv)); v != "" && v != "0" {
 		return nil
 	}
-	// Only the memory's OWN repository counts. A memory that is a plain
-	// directory inside some other repo (a test temp dir under a home repo)
-	// must not be compared against that repo's HEAD.
-	if prefix, ok := gitIn(memory, "rev-parse", "--show-prefix"); !ok || strings.TrimSpace(prefix) != "" {
+	// Only the memory's OWN repository counts: its own, or the shared one it is
+	// a folder of. A memory that is a plain directory inside some other repo (a
+	// test temp dir under a home repo) must not be compared against that repo's
+	// HEAD.
+	shared := store.InShared(memory)
+	memory = brain.Physical(memory)
+	if prefix, ok := gitIn(memory, "rev-parse", "--show-prefix"); !ok || (strings.TrimSpace(prefix) != "" && !shared) {
 		return nil
 	}
-	before, ok := gitIn(memory, "show", "HEAD:"+currentRel)
+	before, ok := gitIn(memory, "show", "HEAD:./"+currentRel)
 	if !ok {
 		return nil
 	}
-	after, ok := gitIn(memory, "show", ":"+currentRel)
+	after, ok := gitIn(memory, "show", ":./"+currentRel)
 	if !ok {
 		after = "" // removed from the index: every block is gone
 	}

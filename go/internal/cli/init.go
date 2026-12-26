@@ -46,6 +46,12 @@ func Init(env Env, opts InitOptions) int {
 
 	var created, skipped []string
 
+	if opts.MemoryPath == "" {
+		// With a shared memory the project gets a folder there and a link here.
+		if line := linkSharedProject(cwd, opts.Project, memory); line != "" {
+			created = append(created, line)
+		}
+	}
 	if _, err := os.Stat(memory); err == nil {
 		skipped = append(skipped, memory+" (mevcut — dokunulmadi)")
 		// A half-made memory (interrupted install, hand-created folder) gets
@@ -56,7 +62,7 @@ func Init(env Env, opts InitOptions) int {
 			return 2
 		}
 		created = append(created, lines...)
-		if _, err := os.Stat(filepath.Join(memory, ".git")); err != nil {
+		if _, err := os.Stat(filepath.Join(memory, ".git")); err != nil && !store.InShared(memory) {
 			if err := exec.Command("git", "init", "--quiet", memory).Run(); err != nil {
 				env.errorf("! git init basarisiz: %s — hafiza reposu elle kurulmali\n", err)
 			} else {

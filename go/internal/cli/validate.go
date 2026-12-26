@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/core"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
@@ -158,7 +159,7 @@ func taskStateFindings(memory string) []Finding {
 			continue
 		}
 		resolved, _ := filepath.Abs(filepath.Join(tasksDir, filepath.FromSlash(target)))
-		if _, err := os.Stat(resolved); err != nil {
+		if !linkResolves(memory, "tasks/OPEN.md", target) {
 			findings = append(findings, Finding{Level: "hata", Path: "tasks/OPEN.md", Msg: "kirik task linki: " + target})
 			continue
 		}
@@ -221,6 +222,17 @@ func taskStateFindings(memory string) []Finding {
 	return findings
 }
 
+// linkResolves checks a relative link the way the project sees it: a note may
+// point out of the memory into the project's own files. Seen from its place in
+// the shared repository such a link leads nowhere, which says nothing.
+func linkResolves(memory, note, target string) bool {
+	rel := filepath.Join(filepath.Dir(filepath.FromSlash(note)), filepath.FromSlash(target))
+	if _, err := os.Stat(filepath.Join(memory, rel)); err == nil {
+		return true
+	}
+	return !filepath.IsLocal(rel) && store.InShared(memory) && brain.Physical(memory) == filepath.Clean(memory)
+}
+
 // Finding is one validation result.
 type Finding struct {
 	Level string // "hata" | "uyari"
@@ -263,6 +275,10 @@ func Validate(env Env, opts ValidateOptions) int {
 			return 2
 		}
 		memory = ctx.MemoryPath
+	}
+
+	if opts.Memory != "" && isStagedCheck(memory) {
+		return validateStaged(env, memory)
 	}
 
 	profiles, unknown := activePIIProfiles(store.MemoryConfig(memory).List("pii_profiles"))
@@ -417,7 +433,7 @@ func Check(memory string, full bool) ([]Finding, error) {
 				strings.HasPrefix(target, "mailto:") || !strings.HasSuffix(target, ".md") {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(filepath.Dir(n.Abs), filepath.FromSlash(target))); err != nil {
+			if !linkResolves(memory, path, target) {
 				add("hata", "kirik markdown link: "+target)
 			}
 		}

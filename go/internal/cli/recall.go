@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/core"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
@@ -92,11 +93,8 @@ func RecallForFile(ctx store.Context, file string) ([]recallHit, error) {
 		return nil, nil
 	}
 	// A note is never recalled for itself: editing memory is not code work.
-	if mem, err := filepath.Abs(ctx.MemoryPath); err == nil {
-		if abs, err := filepath.Abs(file); err == nil &&
-			strings.HasPrefix(strings.ToLower(abs), strings.ToLower(mem)+string(filepath.Separator)) {
-			return nil, nil
-		}
+	if _, inside := brain.Within(ctx.MemoryPath, file); inside {
+		return nil, nil
 	}
 
 	notes, err := store.LoadNotes(ctx.MemoryPath)
@@ -167,8 +165,7 @@ func recallPersonal(ctx store.Context, file string) ([]recallHit, error) {
 	if err != nil {
 		return nil, nil
 	}
-	if mem, err := filepath.Abs(ctx.MemoryPath); err == nil &&
-		strings.HasPrefix(strings.ToLower(abs), strings.ToLower(mem)+string(filepath.Separator)) {
+	if _, inside := brain.Within(ctx.MemoryPath, abs); inside {
 		return nil, nil // editing memory is not machine work
 	}
 	target := strings.ToLower(filepath.ToSlash(abs))
@@ -214,6 +211,7 @@ func HookRecall(env Env, repo string) int {
 		SessionID string         `json:"session_id"`
 		AgentID   string         `json:"agent_id"`
 		Cwd       string         `json:"cwd"`
+		ToolName  string         `json:"tool_name"`
 		ToolInput map[string]any `json:"tool_input"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
@@ -231,6 +229,9 @@ func HookRecall(env Env, repo string) int {
 	}
 	if repo == "" {
 		repo = payload.Cwd
+	}
+	if payload.ToolName != "" && payload.ToolName != "Read" {
+		noteWritten(repo, file)
 	}
 	layers := store.Layers(repo)
 	if len(layers) == 0 {
@@ -314,7 +315,7 @@ var hookEnvelope = hookOutputFor
 // layer.
 func recallShownPath(ctx store.Context, rel string) string {
 	shown := filepath.Join(ctx.MemoryPath, filepath.FromSlash(rel))
-	if ctx.Layer == store.LayerGlobal {
+	if ctx.ManifestPath == "" {
 		return store.TildePath(shown)
 	}
 	if r, err := filepath.Rel(filepath.Dir(ctx.ManifestPath), shown); err == nil {

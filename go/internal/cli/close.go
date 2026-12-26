@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
@@ -183,19 +184,7 @@ func Close(env Env, opts CloseOptions) int {
 	// The layer follows the note: a note under the global memory closes in the
 	// global layer, wherever the session runs. A second close flavour the agent
 	// must remember (`--layer genel`) is a step it will get wrong.
-	if opts.Layer == "" {
-		if g, ok := store.GlobalContext(); ok {
-			for _, n := range opts.Notes {
-				if p, err := filepath.Abs(store.ExpandHome(filepath.FromSlash(n))); err == nil &&
-					filepath.IsAbs(store.ExpandHome(filepath.FromSlash(n))) &&
-					strings.HasPrefix(strings.ToLower(p), strings.ToLower(g.MemoryPath)+string(filepath.Separator)) {
-					opts.Layer = store.LayerGlobal
-					break
-				}
-			}
-		}
-	}
-	ctx, err := store.LoadLayer(opts.Repo, opts.Layer)
+	ctx, err := closeContext(opts)
 	if err != nil {
 		env.printf("HATA: %s.\n", err) // stdout — bkz. search.go
 		return 2
@@ -215,11 +204,11 @@ func Close(env Env, opts CloseOptions) int {
 	// recorded; it just is not gated on code state.
 	var name, head string
 	var dirty int
-	if ctx.Personal {
+	if ctx.Personal || ctx.ProjectDir() == "" {
 		name = ctx.Data.Str("project")
 	} else {
 		// Sinir: manifest dizini — git aramasi projeden disari cikamaz.
-		name, head, dirty = workState(repo, filepath.Dir(ctx.ManifestPath), ctx.MemoryPath)
+		name, head, dirty = workState(repo, ctx.ProjectDir(), ctx.MemoryPath)
 	}
 
 	if opts.Check && ctx.Personal {
@@ -322,8 +311,8 @@ func Close(env Env, opts CloseOptions) int {
 		// written: a refresh edits a consumer's AGENTS.md, which changes the
 		// dirty count the record fingerprints.
 		refreshErr = refreshIndex(env, ctx)
-		if !ctx.Personal {
-			name, head, dirty = workState(repo, filepath.Dir(ctx.ManifestPath), ctx.MemoryPath)
+		if !ctx.Personal && ctx.ProjectDir() != "" {
+			name, head, dirty = workState(repo, ctx.ProjectDir(), ctx.MemoryPath)
 			record.Repo = name
 			record.Head = head
 			record.Dirty = dirty
@@ -333,6 +322,7 @@ func Close(env Env, opts CloseOptions) int {
 		env.errorf("HATA: capture log yazilamadi: %s\n", err)
 		return 2
 	}
+	defer requestSync(0)
 
 	if record.Decision == "captured" {
 		env.printf("✓ capture karari kaydedildi: %d not (%s)\n",
@@ -383,12 +373,17 @@ func memoryRelNote(memory, note string) (string, bool) {
 	}
 	rel, err := filepath.Rel(root, abs)
 	if err != nil || !insideRoot(rel) {
-		return "", false
+		// The same folder may be spelled two ways: through the project's link
+		// and by its place in the shared memory.
+		root, abs = brain.Physical(root), brain.Physical(abs)
+		if rel, err = filepath.Rel(root, abs); err != nil || !insideRoot(rel) {
+			return "", false
+		}
 	}
 	// Kökün altındaki HER bileşen symlink olamaz: store.WalkNotes symlink
 	// girdilerini atlar, dolayısıyla böyle bir dosya kayıtlı bir not değildir
 	// (haritada/aramada bulunmaz). Kökün kendisi symlink olabilir — WalkNotes
-	// kökü EvalSymlinks ile çözer — bu yüzden denetim kökün altından başlar.
+	// kökü bağlardan arındırır — bu yüzden denetim kökün altından başlar.
 	cur := root
 	parts := strings.Split(rel, string(filepath.Separator))
 	for i, part := range parts {
@@ -411,16 +406,7 @@ func memoryRelNote(memory, note string) (string, bool) {
 		}
 	}
 	// Symlink çözümü de kök içinde kalmalı: içerideki bağ dışarıyı göstermesin.
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", false
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", false
-	}
-	rrel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil || !insideRoot(rrel) {
+	if _, inside := brain.Within(root, abs); !inside {
 		return "", false
 	}
 	return filepath.ToSlash(rel), true

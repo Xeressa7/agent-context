@@ -235,6 +235,7 @@ func Rule(env Env, opts RuleOptions) int {
 		env.errorf("HATA: %s yazilamadi: %s\n", store.TildePath(path), err)
 		return 2
 	}
+	defer requestSync(0)
 	env.printf("✓ kural eklendi (%s): %s\n", store.TildePath(path), line)
 	env.printf("  Her oturumda ~/.claude/CLAUDE.md importuyla yuklenir; bu oturumda hemen uygula.\n")
 	if err := syncRuleCopy(env, g.MemoryPath); errors.Is(err, errRulesMarkup) {

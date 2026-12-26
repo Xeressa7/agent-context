@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
@@ -62,6 +63,9 @@ func Doctor(env Env, repo string) int {
 		}
 		start = wd
 	}
+	if ctx, err := store.LoadContext(start); err == nil && ctx.Layer == store.LayerProject && ctx.ManifestPath == "" {
+		return doctorProject(env, ctx)
+	}
 	manifestPath := store.FindManifest(start)
 	if g, ok := store.GlobalContext(); ok {
 		legacy := ""
@@ -98,7 +102,7 @@ func Doctor(env Env, repo string) int {
 		check(len(store.RepoScope(data)) > 0, "context.yaml · scope: "+data.Repr("scope"))
 	}
 
-	memory := store.MemoryPathFor(manifestPath, data.Str("memory_path"))
+	memory := store.ManifestMemory(manifestPath, data)
 	info, err := os.Stat(memory)
 	isDir := err == nil && info.IsDir()
 	check(isDir, "memory_path erisilebilir ("+memory+")")
@@ -187,11 +191,11 @@ func Doctor(env Env, repo string) int {
 	// Tüketici kaydı bakımı: ölü girdi tazelenmeyen repo demek, kayıtsız repo
 	// listeye hiç girmemiş demek. İkisi de uyarı — çıkış kodunu etkilemez.
 	if isDir {
-		for _, dead := range deadConsumerEntries(memory) {
+		ctx := store.Context{ManifestPath: manifestPath, Data: data, MemoryPath: memory}
+		for _, dead := range deadConsumerEntries(ctx) {
 			warns = append(warns, Finding{"uyari", "ctx.yaml",
 				"consumers girdisi çözülemedi: " + dead + " — liste hafızaya göreli olmalı"})
 		}
-		ctx := store.Context{ManifestPath: manifestPath, Data: data, MemoryPath: memory}
 		for _, m := range undiscoveredConsumers(ctx) {
 			warns = append(warns, Finding{"uyari", filepath.Base(filepath.Dir(m)),
 				"hafızayı okuyor ama consumers listesinde yok — haritası tazelenmiyor " +
@@ -209,6 +213,7 @@ func Doctor(env Env, repo string) int {
 			env.printf("  ⚠ %s · %s\n", w.Path, w.Msg)
 		}
 	}
+	doctorShared(env)
 	return failed
 }
 
@@ -286,6 +291,7 @@ func doctorGlobal(env Env, g store.Context, legacy string) int {
 			env.printf("  ⚠ %s · %s\n", w.Path, w.Msg)
 		}
 	}
+	doctorShared(env)
 	return failed
 }
 
@@ -301,6 +307,7 @@ var pendingIgnoreWarning = Finding{"uyari", ".gitignore",
 // order: a later `!` negation cancels an earlier match, and the last rule that
 // matches the path or its parent directory wins.
 func pendingIgnored(memory string) bool {
+	memory = brain.Physical(memory)
 	probes := []string{flushDir + "/ctx-probe.md"}
 	if entries, err := os.ReadDir(filepath.Join(memory, filepath.FromSlash(flushDir))); err == nil {
 		for _, entry := range entries {

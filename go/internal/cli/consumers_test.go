@@ -69,7 +69,7 @@ func TestDeadEntriesFlagRoofRelative(t *testing.T) {
 		"version: 1\nproject: cati\nmemory_path: mem\nrole: current\n")
 	writeFile(t, filepath.Join(mem, "ctx.yaml"), "consumers: [.., ../sunc, server]\n")
 	// `..` çözülür (çatı manifesti var), `server` ölüdür.
-	if got := deadConsumerEntries(mem); len(got) != 1 || got[0] != "server" {
+	if got := deadConsumerEntries(store.Context{MemoryPath: mem}); len(got) != 1 || got[0] != "server" {
 		t.Errorf("ölü = %v", got)
 	}
 }

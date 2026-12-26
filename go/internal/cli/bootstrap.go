@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
+	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
 // BootstrapOptions mirrors the Python `ctx bootstrap` flags.
@@ -655,6 +656,9 @@ func installHooks(write bool) ([]string, bool) {
 func installQualityGate(memory string, write bool) ([]string, bool) {
 	var report []string
 	failed := false
+	if store.InShared(memory) {
+		return append(report, "= ortak hafiza deposunun kapisi gecerli"), false
+	}
 	if _, err := os.Stat(filepath.Join(memory, ".git")); err != nil {
 		return append(report, "! hafiza bir git reposu degil — kalite kapisi atlandi"), false
 	}

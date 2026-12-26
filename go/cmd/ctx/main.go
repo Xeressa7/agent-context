@@ -31,6 +31,9 @@ Kullanim:
   ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] [--no-lost] (anlattığı kod nottan sonra değişen + andığı ad kodda kalmayan notlar — salt okunur)
    ctx self-update [--check]  (kurulumu güncelle: fetch + fast-forward)
   ctx recap [--repo YOL]      (devam sorusu: proje durumu + kisisel kimlik paketi)
+  ctx sync                    (ortak hafizayi diger bilgisayarlarla esitle; normalde arka planda kendisi kosar)
+  ctx project [--name AD]     (bu git projesine ortak hafizada klasor ac)
+  ctx schedule install|remove [--dry-run]  (iki dakikada bir arka plan esitlemesi)
   ctx rule "kural — gerekce"  (kisisel kurala ekle; ~/.claude/CLAUDE.md importuyla her oturumda)
 
 Butun komutlar Go'da. Eski Turkce bayrak adlari gizli takma ad olarak kabul edilir.
@@ -76,6 +79,38 @@ func run(env cli.Env, args []string) int {
 		return runStale(env, args[1:])
 	case "self-update":
 		return runSelfUpdate(env, args[1:])
+	case "sync":
+		fs := newFlagSet("sync")
+		opts := cli.SyncOptions{}
+		fs.BoolVar(&opts.Quiet, "quiet", false, "hicbir sey yazma (kancalar)")
+		fs.DurationVar(&opts.Delay, "delay", 0, "baslamadan once bekle")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		return cli.Sync(env, opts)
+	case "tick": // run by the OS scheduler
+		return cli.Tick()
+	case "project":
+		fs := newFlagSet("project")
+		opts := cli.ProjectOptions{}
+		fs.StringVar(&opts.Repo, "repo", "", "projenin dizini")
+		fs.StringVar(&opts.Name, "name", "", "gorunen ad (varsayilan: depo adi)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		return cli.ProjectCreate(env, opts)
+	case "schedule":
+		fs := newFlagSet("schedule")
+		opts := cli.ScheduleOptions{}
+		fs.BoolVar(&opts.Dry, "dry-run", false, "hicbir sey yazma, ne yapacagini goster")
+		flags, rest := reorder(fs, args[1:])
+		if err := fs.Parse(flags); err != nil {
+			return 2
+		}
+		if len(rest) == 1 {
+			opts.Action = rest[0]
+		}
+		return cli.Schedule(env, opts)
 	case "rule":
 		out, errOut := env.Out, env.Err
 		if out == nil {

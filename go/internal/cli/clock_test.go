@@ -13,6 +13,7 @@ import (
 // tests that want one set CTX_GLOBAL themselves.
 func TestMain(m *testing.M) {
 	os.Setenv("CTX_GLOBAL", "off")
+	launchSync = func(delay, wait time.Duration) {} // no test starts a process
 	checkNow = func() time.Time { return time.Date(2026, 8, 20, 12, 0, 0, 0, time.Local) }
 	os.Exit(m.Run())
 }
