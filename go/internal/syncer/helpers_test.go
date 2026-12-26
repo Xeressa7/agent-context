@@ -99,10 +99,11 @@ func (c *clone) read(p string) string {
 var testSecret = regexp.MustCompile(`SECRET-[a-z0-9]+`)
 
 func testScan(_ string, data []byte) []Reason {
-	if testSecret.Match(data) {
-		return []Reason{{Kind: KindSecret, Text: "test"}}
+	var out []Reason
+	for _, m := range testSecret.FindAll(data, -1) {
+		out = append(out, Reason{Kind: KindSecret, Text: "test", Value: string(m)})
 	}
-	return nil
+	return out
 }
 
 func (c *clone) options() Options {
@@ -228,7 +229,7 @@ func converge(clones ...*clone) {
 		idle := true
 		for _, c := range clones {
 			c.sync()
-			var bases map[string]entryJSON
+			var bases map[string]base
 			readJSON(filepath.Join(c.dir, ".git", workDirName, "bases.json"), &bases)
 			idle = idle && len(bases) == 0
 		}

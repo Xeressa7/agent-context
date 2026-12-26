@@ -381,6 +381,17 @@ def run(args) -> dict:
     result = {"id": pid, "commits": int(line(source, "rev-list", "--count", head)), "left_out_dirty": len(dirty),
               "commits_on_other_branches": elsewhere, "remotes": remotes,
               "left_out_raw_digests": len(line(source, "ls-tree", "-r", "--name-only", "HEAD", "--", "sessions/.pending").splitlines())}
+    left = []
+    behind = line(source, "rev-list", "--count", "HEAD..@{upstream}")
+    if behind not in ("", "0"):
+        left.append(f"{behind} commit(s) of its upstream are not in this copy; pull first")
+    left += [f"stash: {s}" for s in line(source, "stash", "list").splitlines()]
+    left += [f"branch: {b}" for b in line(source, "branch", "--no-merged", "HEAD", "--format=%(refname:short)").splitlines()]
+    left += [f"ignored file: {f}" for f in line(source, "ls-files", "--others", "--ignored", "--exclude-standard").splitlines()
+             if "sessions/.pending/" not in f]
+    result["not_carried"] = left
+    for item in left:
+        print(f"UYARI: {item}", file=sys.stderr)
     findings = scan(find_ctx(args.ctx), source)
     accepted = set(args.accept)
     if args.accept_file:

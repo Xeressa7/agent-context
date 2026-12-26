@@ -309,7 +309,6 @@ func TestHeldLinePerKind(t *testing.T) {
 		syncer.KindSecret:    {"guvenli bir yere tasi", "kullaniciya sade bir cumleyle soyle"},
 		syncer.KindPersonal:  {"Bilgiyi koruyarak", "yeniden ifade et"},
 		syncer.KindTechnical: {"dosya cok buyuk", "dokunmak gerekmez"},
-		syncer.KindDeletion:  {"kullaniciya sor"},
 	} {
 		got := line(kind, "dosya cok buyuk")
 		for _, w := range want {
@@ -318,7 +317,7 @@ func TestHeldLinePerKind(t *testing.T) {
 			}
 		}
 		for _, bad := range []string{"cikar", "sil;", "silin", "bildirme"} {
-			if kind != syncer.KindDeletion && strings.Contains(got, bad) {
+			if strings.Contains(got, bad) {
 				t.Errorf("%s: %q says %q", kind, got, bad)
 			}
 		}
@@ -369,18 +368,18 @@ func TestScanHistorySeesEveryRevision(t *testing.T) {
 	repo := t.TempDir()
 	writeFile(t, filepath.Join(repo, "ctx.yaml"), "pii_profiles: [tr]\n")
 	writeFile(t, filepath.Join(repo, "facts", "a.md"), "api_key: abcdefghijklmnop12345\n")
-	writeFile(t, filepath.Join(repo, "sessions", ".pending", "ham.md"), "ali@example.com\n")
+	writeFile(t, filepath.Join(repo, "sessions", ".pending", "ham.md"), "10000000146\n")
 	gitOK(t, repo, "init", "-q")
 	gitOK(t, repo, "add", "-A")
 	gitOK(t, repo, "commit", "-qm", "1")
-	writeFile(t, filepath.Join(repo, "facts", "a.md"), "temiz\nveli@example.com\n")
+	writeFile(t, filepath.Join(repo, "facts", "a.md"), "temiz\nveli 10000000146\n")
 	gitOK(t, repo, "commit", "-qam", "2")
 	env, out, _ := testEnv()
 	if code := ScanHistory(env, ScanOptions{Memory: repo}); code != 0 {
 		t.Fatal(out.String())
 	}
 	got := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(got) != 2 || !strings.Contains(out.String(), "atanmis anahtar@facts/a.md#") || !strings.Contains(out.String(), "e-posta@facts/a.md#") ||
+	if len(got) != 2 || !strings.Contains(out.String(), "atanmis anahtar@facts/a.md#") || !strings.Contains(out.String(), "kimlik numarasi@facts/a.md#") ||
 		strings.Contains(out.String(), "abcdefgh") || strings.Contains(out.String(), "veli") || strings.Contains(out.String(), "pending") {
 		t.Errorf("findings:\n%s", out.String())
 	}
@@ -416,19 +415,15 @@ func TestStagedGateJudgesOnlyTheCommit(t *testing.T) {
 	}
 }
 
-func TestScannerScopesPersonalData(t *testing.T) {
-	_, mem, _ := sharedArea(t)
-	writeFile(t, filepath.Join(mem, "ctx.yaml"), "kind: personal\nskip_dirs: [profil]\n")
-	scan := memoryScanner(mem)
-	mail := []byte("ali@example.com\n")
-	for path, held := range map[string]bool{"facts/a.md": true, "profil/Kimlik.md": false, "README.md": false,
-		"projects/app/tasks/OPEN.md": true, ".conflicts/facts/a.0123456789.md": true} {
-		if got := len(scan(path, mail)) > 0; got != held {
-			t.Errorf("%s held=%v", path, got)
+// The repository is private: only credentials and real ID numbers stop a file.
+func TestGateIgnoresOrdinaryPersonalData(t *testing.T) {
+	for text, held := range map[string]bool{
+		"ali@example.com, 0532 123 45 67, TR330006100519786457841326, 4111 1111 1111 1111": false,
+		"kimlik 10000000146": true, "siparis 12345678901": false, "token: abcdefghijklmnop12345": true,
+	} {
+		if got := len(scanFile("facts/a.md", []byte(text))) > 0; got != held {
+			t.Errorf("%q held=%v", text, got)
 		}
-	}
-	if len(scan("profil/Kimlik.md", []byte("token: abcdefghijklmnopqrstuv"))) == 0 {
-		t.Error("a secret passes anywhere")
 	}
 }
 
@@ -475,5 +470,104 @@ func TestSyncKeepsOverwrittenSessionEntry(t *testing.T) {
 	}
 	if n := len(syncer.Conflicts(filepath.Join(mem, "projects", "app"))); n != 1 {
 		t.Errorf("pruning made a copy: %d", n)
+	}
+}
+
+// The whole path a real accident takes: the folder is wiped through the link,
+// then the running session writes a note.
+func TestWipeThroughLinkThenNote(t *testing.T) {
+	_, mem, proj := sharedArea(t)
+	addManifest(t, proj)
+	ctx, _ := store.LoadContext(proj)
+	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(mem, "projects", "app")
+	current := readFile(t, filepath.Join(app, "sessions", "CURRENT.md"))
+	os.RemoveAll(app)
+	os.Remove(ctx.MemoryPath) // the link itself
+	file := filepath.Join(app, "facts", "yeni.md")
+	writeFile(t, file, validNote("Yeni", ""))
+	RepairShared() // main does this before every command
+	env, _, _ := testEnv()
+	env.In = strings.NewReader(`{"cwd":"` + filepath.ToSlash(proj) + `","tool_name":"Write","tool_input":{"file_path":"` + filepath.ToSlash(file) + `"}}`)
+	HookRecall(env, "")
+	if readFile(t, filepath.Join(app, "sessions", "CURRENT.md")) != current {
+		t.Error("a template replaced the real state file")
+	}
+	ctx, _ = store.LoadContext(proj)
+	if notes, _ := store.WalkNotes(ctx.MemoryPath); len(notes) != 2 {
+		t.Errorf("notes: %v", notes)
+	}
+	if got := memoryAttention(ctx); !strings.Contains(got, "geri yuklendi") {
+		t.Errorf("nobody is told: %q", got)
+	}
+	if got := memoryAttention(ctx); got != "" {
+		t.Errorf("told twice: %q", got)
+	}
+}
+
+func TestSessionStartNamesOldFolderAndDeadSync(t *testing.T) {
+	_, mem, proj := sharedArea(t)
+	addManifest(t, proj)
+	writeFile(t, filepath.Join(proj, ".memory", "facts", "x.md"), "x\n")
+	ctx, _ := store.LoadContext(proj)
+	if got := memoryAttention(ctx); strings.Count(got, "\n") != 0 || !strings.Contains(got, "iki yerde") {
+		t.Errorf("old folder: %q", got)
+	}
+	old := time.Now().Add(-30 * time.Hour)
+	os.Chtimes(filepath.Join(mem, ".git", "config"), old, old)
+	if got := memoryAttention(ctx); !strings.Contains(got, "hic calismadi") {
+		t.Errorf("dead sync: %q", got)
+	}
+}
+
+func TestAdoptOldFolder(t *testing.T) {
+	home, mem, proj := sharedArea(t)
+	old := filepath.Join(proj, ".memory")
+	note := readFile(t, filepath.Join(mem, "projects", "app", "facts", "rapor.md"))
+	writeFile(t, filepath.Join(old, "facts", "rapor.md"), note)
+	writeFile(t, filepath.Join(old, ".gitignore"), "yerel.md\n")
+	gitOK(t, old, "init", "-q")
+	gitOK(t, old, "add", "-A")
+	gitOK(t, old, "commit", "-qm", "1")
+	opts := AdoptOptions{Project: proj, Backup: filepath.Join(home, "yedek"), Apply: true}
+	run := func(o AdoptOptions) (int, string) {
+		env, out, _ := testEnv()
+		return ProjectAdopt(env, o), out.String()
+	}
+	// Everything the shared memory lacks is listed, wherever it hides.
+	writeFile(t, filepath.Join(old, "yerel.md"), "gozardi edilen\n")
+	writeFile(t, filepath.Join(old, "facts", "kirli.md"), "commit edilmemis\n")
+	gitOK(t, old, "checkout", "-qb", "yan")
+	writeFile(t, filepath.Join(old, "facts", "yan.md"), "yan dal\n")
+	gitOK(t, old, "add", "facts/yan.md")
+	gitOK(t, old, "commit", "-qm", "yan")
+	gitOK(t, old, "checkout", "-q", "-")
+	writeFile(t, filepath.Join(old, "facts", "rapor.md"), "zulada\n")
+	gitOK(t, old, "stash", "-q")
+	code, out := run(opts)
+	for _, want := range []string{".gitignore", "yerel.md", "facts/kirli.md", "facts/yan.md", "facts/rapor.md (git gecmisinde"} {
+		if code != 1 || !strings.Contains(out, want) {
+			t.Errorf("not listed: %s\n%s", want, out)
+		}
+	}
+	os.RemoveAll(old)
+	writeFile(t, filepath.Join(old, "facts", "rapor.md"), strings.ReplaceAll(note, "\n", "\r\n"))
+	gitOK(t, old, "init", "-q")
+	gitOK(t, old, "-c", "core.autocrlf=input", "add", "-A")
+	gitOK(t, old, "commit", "-qm", "1")
+	dry := opts
+	dry.Apply = false
+	if code, out := run(dry); code != 0 || brain.LinkState(brain.Project{Dir: filepath.Join(mem, "projects", "app")}, old) != "directory" {
+		t.Fatalf("dry run: %d %s", code, out)
+	}
+	if code, out := run(opts); code != 0 || !brain.SameDir(old, filepath.Join(mem, "projects", "app")) {
+		t.Fatalf("apply: %d %s", code, out)
+	}
+	undo := opts
+	undo.Undo = true
+	if code, out := run(undo); code != 0 || brain.SameDir(old, filepath.Join(mem, "projects", "app")) || !strings.Contains(readFile(t, filepath.Join(old, "facts", "rapor.md")), "Rapor") {
+		t.Fatalf("undo: %d %s", code, out)
 	}
 }

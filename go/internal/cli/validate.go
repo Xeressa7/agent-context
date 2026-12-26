@@ -509,7 +509,7 @@ func stateFileSweep(memory string, patterns []piiPattern) []Finding {
 		if err != nil {
 			continue
 		}
-		text, _ := decodeText(raw)
+		text := decodeText(raw)
 		rel, _ := filepath.Rel(memory, f)
 		rel = filepath.ToSlash(rel)
 		for _, h := range findSecrets(text) {

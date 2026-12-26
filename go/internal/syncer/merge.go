@@ -68,7 +68,7 @@ func (r *repo) mergeFile(path string, base, ours, theirs version, scan ScanFunc)
 			return mergeResult{}, err
 		}
 		// Two clean halves can still join into something the gate refuses.
-		if (clean || union) && (scan == nil || len(scan(path, merged)) == 0) {
+		if (clean || union) && len(newFindings(scan, path, merged, ours.data, theirs.data)) == 0 {
 			oids, err := r.writeBlobs([][]byte{merged})
 			if err != nil {
 				return mergeResult{}, err

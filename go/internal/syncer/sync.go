@@ -27,8 +27,10 @@ type Options struct {
 	// Overwrites reports that a rewrite of sessions/CURRENT.md dropped another
 	// session's entry; the previous version is then kept as a copy. Optional.
 	Overwrites func(before, after []byte) bool
-	// AllowDeletions confirms deletions the guard would hold back.
-	AllowDeletions bool
+	// Remove deletes one project (its folder name) on purpose, everywhere.
+	Remove string
+	// KeepDir receives a copy of every held version. Optional.
+	KeepDir string
 	// Timeout caps the whole run; network calls stop at it.
 	Timeout time.Duration
 	// Wait is how long to wait for a run already in progress.
@@ -63,7 +65,7 @@ type session struct {
 	remoteRef  string // full ref on the remote
 	tracking   string // full local ref mirroring it
 	held       []Held
-	bases      map[string]entryJSON
+	bases      map[string]base
 	basesDirty bool
 	arrivals   []Arrival
 	unsaved    map[string]bool
@@ -93,28 +95,36 @@ func Configured(dir string) bool {
 	return err == nil && strings.Contains(string(raw), "[remote ")
 }
 
-// Run brings the local clone and the remote to the same state.
-func Run(opts Options) (Status, error) {
+// open takes the lock on a clone.
+func open(opts Options) (*session, func(), error) {
 	dir := brain.Physical(opts.Dir)
 	r := &repo{dir: dir, gitDir: filepath.Join(dir, ".git")}
 	r.work = workDir(r.gitDir)
 	if !Configured(dir) {
-		return Status{}, ErrNotSynced
+		return nil, nil, ErrNotSynced
 	}
 	if err := os.MkdirAll(r.work, 0o700); err != nil {
-		return Status{}, err
+		return nil, nil, err
 	}
 	unlock, err := waitLock(filepath.Join(r.work, "lock"), opts.Wait)
 	if err != nil {
-		return Status{}, err
+		return nil, nil, err
 	}
-	defer unlock()
-
 	s := &session{repo: r, opts: opts, host: opts.host, unsaved: map[string]bool{}}
 	if s.host == "" {
 		s.host = hostName()
 	}
-	status, _ := ReadStatus(dir)
+	return s, unlock, nil
+}
+
+// Run brings the local clone and the remote to the same state.
+func Run(opts Options) (Status, error) {
+	s, unlock, err := open(opts)
+	if err != nil {
+		return Status{}, err
+	}
+	defer unlock()
+	status, _ := ReadStatus(s.dir)
 	status.LastTry = s.now()
 	err = s.run(&status)
 	status.Problem, status.Kind = "", ""
@@ -126,9 +136,15 @@ func Run(opts Options) (Status, error) {
 		status.Unpushed = s.count(s.tracking)
 	}
 	status.Behind = s.behind
+	if s.head != "" {
+		if rerr := s.rememberRoots(); err == nil {
+			err = rerr
+		}
+	}
 	if err == nil && !status.Offline {
 		status.LastOK, status.FailingSince = s.now(), time.Time{}
 		s.collectGarbage(&status)
+		s.pruneKept()
 	} else if status.FailingSince.IsZero() {
 		status.FailingSince = s.now()
 	}
@@ -232,20 +248,21 @@ func (s *session) locate() error {
 	return nil
 }
 
-func (s *session) run(status *Status) error {
-	timeout := s.opts.Timeout
-	if timeout <= 0 {
-		timeout = defaultTimeout
+func (s *session) nothingOpen() error {
+	if open := s.unfinished(); open != "" {
+		return &problem{KindUnfinished, "hafiza deposunda yarim kalmis bir git islemi var (" + open + ")"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	return nil
+}
 
+// prepare finishes whatever an earlier run left behind.
+func (s *session) prepare() error {
 	s.removeStaleLocks(time.Now())
 	if err := s.locate(); err != nil {
 		return err
 	}
-	if open := s.unfinished(); open != "" {
-		return &problem{KindUnfinished, "hafiza deposunda yarim kalmis bir git islemi var (" + open + ")"}
+	if err := s.nothingOpen(); err != nil {
+		return err
 	}
 	s.loadBases()
 	readJSON(filepath.Join(s.work, "arrivals.json"), &s.arrivals)
@@ -256,7 +273,17 @@ func (s *session) run(status *Status) error {
 		return err
 	}
 	s.step("start")
-	if err := s.resume(); err != nil {
+	return s.resume()
+}
+
+func (s *session) run(status *Status) error {
+	timeout := s.opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := s.prepare(); err != nil {
 		return err
 	}
 
@@ -271,6 +298,14 @@ func (s *session) run(status *Status) error {
 				continue
 			}
 			return err
+		}
+		if s.opts.Remove != "" {
+			if err := s.removeProject(s.opts.Remove); errors.Is(err, errMoved) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			s.opts.Remove = ""
 		}
 		s.again = false
 		remote, err := s.fetch(ctx)
@@ -293,12 +328,15 @@ func (s *session) run(status *Status) error {
 		}
 		if s.head != remote {
 			if err := s.gate(remote); err != nil {
-				if errors.Is(err, errMoved) || errors.Is(err, errWithheld) {
+				if errors.Is(err, errMoved) || errors.Is(err, errWithheld) || errors.Is(err, errRestored) {
 					continue
 				}
 				return err
 			}
 			s.step("push")
+			if err := s.nothingOpen(); err != nil {
+				return err
+			}
 			if err := s.push(ctx); err != nil {
 				now, lsErr := s.remoteHead(ctx)
 				if lsErr != nil {
@@ -450,7 +488,14 @@ func (s *session) fetch(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if seen != "" && seen != head {
-		if _, err := s.git("merge-base", "--is-ancestor", seen, head); err != nil {
+		kept := func(commit, by string) bool {
+			_, err := s.git("merge-base", "--is-ancestor", commit, by)
+			return err == nil
+		}
+		// Rewritten here (an amend and a forced push): our own history dropped
+		// the old commit as well and already contains the new one.
+		ours := s.head != "" && kept(head, s.head) && !kept(seen, s.head)
+		if !kept(seen, head) && !ours {
 			return "", &problem{KindHistory, "uzak deponun gecmisi yeniden yazilmis"}
 		}
 	}
@@ -541,7 +586,7 @@ func (s *session) install(job pending, mine, changes tree) error {
 		return err
 	}
 	for p, base := range failed {
-		s.needBase(p, ancestor(base, job.Lost[p]))
+		s.needBase(p, ancestor(base, job.Lost[p]), changes[p].oid)
 	}
 	if err := s.saveBases(); err != nil {
 		return err

@@ -18,13 +18,14 @@ const (
 	KindSecret    = "secret"
 	KindPersonal  = "personal"
 	KindTechnical = "technical" // the content is fine, the file is not
-	KindDeletion  = "deletion"  // Path is a memory folder ("" for the personal one)
 )
 
 // Reason is why something stayed on this computer.
 type Reason struct {
 	Kind string `json:"kind"`
 	Text string `json:"text"`
+	// Value tells findings apart (a digest, never the value itself).
+	Value string `json:"-"`
 }
 
 // Held is a file kept out of the shared repository, with the reasons.
@@ -35,7 +36,7 @@ type Held struct {
 
 // Kind is the most serious of the reasons.
 func (h Held) Kind() string {
-	for _, kind := range []string{KindSecret, KindPersonal, KindDeletion} {
+	for _, kind := range []string{KindSecret, KindPersonal} {
 		for _, r := range h.Reasons {
 			if r.Kind == kind {
 				return kind

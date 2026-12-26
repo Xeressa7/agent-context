@@ -91,14 +91,14 @@ func ManifestMemory(manifestPath string, data Manifest) string {
 	}
 	root := filepath.Dir(manifestPath)
 	info, err := os.Lstat(memory)
-	if err == nil && info.IsDir() && !InShared(memory) {
-		return memory
-	}
 	p, ok := brain.Lookup(mem, root)
 	if !ok {
 		return memory
 	}
 	brain.Record(root, p.ID)
+	if err == nil && info.IsDir() && !InShared(memory) {
+		return memory // the project's old folder, until somebody adopts it
+	}
 	if err == nil {
 		if brain.Repoint(mem, p, memory) {
 			return memory

@@ -262,7 +262,7 @@ func (s *session) checkSwap(id string) bool {
 		return true
 	}
 	// The displaced file holds an edit made on top of the old version.
-	s.needBase(j.Path, j.Old.entry())
+	s.needBase(j.Path, j.Old.entry(), j.New.Oid)
 	cur, readErr := os.ReadFile(target)
 	switch {
 	case os.IsNotExist(readErr):

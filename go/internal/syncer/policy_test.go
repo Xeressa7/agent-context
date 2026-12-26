@@ -3,6 +3,7 @@ package syncer
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -27,8 +28,16 @@ func TestDeletedArrivalStaysDeleted(t *testing.T) {
 	want := lines(3, "eski") + "kendi satirim\n"
 	a.write("facts/n.md", want)
 	converge(a, b)
-	if a.read("facts/n.md") != want || b.read("facts/n.md") != want || len(a.conflicts()) != 0 {
+	// It may also have been written from a copy older than the arrival; the
+	// arrived version is kept beside it, the saved file stays as it is.
+	if a.read("facts/n.md") != want || b.read("facts/n.md") != want || len(a.conflicts()) != 1 {
 		t.Errorf("%q %v", a.read("facts/n.md"), a.conflicts())
+	}
+	edited := strings.Replace(want, "eski satiri numara 2", "degisti", 1)
+	a.write("facts/n.md", edited)
+	converge(a, b)
+	if b.read("facts/n.md") != edited || len(a.conflicts()) != 1 {
+		t.Errorf("later edits made more copies: %v", a.conflicts())
 	}
 }
 
@@ -98,45 +107,284 @@ func TestCaseOnlyRename(t *testing.T) {
 	}
 }
 
-func TestMassDeletionIsHeld(t *testing.T) {
+func project(id string, notes int) map[string]string {
+	root := "projects/" + id + "/"
+	files := map[string]string{root + "project.yaml": "name: " + id + "\nremotes: []\n", root + "tasks/OPEN.md": "# gercek isler\n",
+		root + "sessions/CURRENT.md": "# gercek durum\n"}
+	for i := 0; i < notes; i++ {
+		files[fmt.Sprintf("%sfacts/n%d.md", root, i)] = fmt.Sprintf("%s notu %d\n", id, i)
+	}
+	return files
+}
+
+func (c *clone) count(prefix string) (n int) {
+	for p := range c.files() {
+		if strings.HasPrefix(p, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// `rm -rf .memory/` follows the link. The folder comes back from the last
+// commit, whether or not somebody has already written the next note.
+func TestWipedProjectIsRestored(t *testing.T) {
 	t.Parallel()
-	files := map[string]string{"projects/kucuk/project.yaml": "name: k\nremotes: []\n", "projects/kucuk/facts/a.md": "a\n",
-		"projects/dolu/project.yaml": "name: d\nremotes: []\n"}
-	for i := 0; i < 20; i++ {
-		files[fmt.Sprintf("projects/dolu/facts/n%d.md", i)] = fmt.Sprintf("not %d\n", i)
+	for name, wipe := range map[string]func(c *clone){
+		"folder":          func(c *clone) { os.RemoveAll(c.path("projects/app")) },
+		"then a new note": func(c *clone) { os.RemoveAll(c.path("projects/app")); c.write("projects/app/facts/yeni.md", "yeni\n") },
+		"notes only":      func(c *clone) { os.RemoveAll(c.path("projects/app/facts")) },
+		"committed by hand": func(c *clone) {
+			os.RemoveAll(c.path("projects/app"))
+			git(t, c.dir, "add", "-A")
+			git(t, c.dir, "commit", "-qm", "elle")
+		},
+		"templates and committed": func(c *clone) {
+			os.RemoveAll(c.path("projects/app"))
+			c.write("projects/app/tasks/OPEN.md", "# bos sablon\n")
+			git(t, c.dir, "add", "-A")
+			git(t, c.dir, "commit", "-qm", "elle")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bare := newRemote(t, project("app", 30))
+			a, b := newClone(t, bare, "a"), newClone(t, bare, "b")
+			settle(a, b)
+			wipe(a)
+			a.write("facts/baska.md", "baska\n")
+			a.sync()
+			b.sync()
+			for _, c := range []*clone{a, b} {
+				if n := c.count("projects/app/facts/n"); n != 30 {
+					t.Errorf("%s: %d notes left", c.name, n)
+				}
+				if name != "templates and committed" && c.read("projects/app/tasks/OPEN.md") != "# gercek isler\n" {
+					t.Errorf("%s: %q", c.name, c.read("projects/app/tasks/OPEN.md"))
+				}
+			}
+			if name == "then a new note" && b.read("projects/app/facts/yeni.md") != "yeni\n" {
+				t.Error("the new note was lost")
+			}
+			if b.read("facts/baska.md") != "baska\n" {
+				t.Error("the rest did not sync")
+			}
+			if TakeRestored(a.dir, "projects/app/") == 0 || TakeRestored(a.dir, "projects/app/") != 0 {
+				t.Error("must be told exactly once")
+			}
+		})
+	}
+}
+
+func TestHooksSeeAWipeWithoutGit(t *testing.T) {
+	t.Parallel()
+	bare := newRemote(t, project("app", 6))
+	a := newClone(t, bare, "a")
+	a.sync()
+	if LooksWiped(a.dir) {
+		t.Fatal("healthy memory looks wiped")
+	}
+	os.RemoveAll(a.path("projects/app"))
+	if !LooksWiped(a.dir) {
+		t.Fatal("not noticed")
+	}
+	if err := Repair(a.options()); err != nil || LooksWiped(a.dir) || a.count("projects/app/") != 9 {
+		t.Errorf("%v %d", err, a.count("projects/app/"))
+	}
+}
+
+// Deleting many notes is ordinary work, and so is moving them.
+func TestOrdinaryDeletionsSync(t *testing.T) {
+	t.Parallel()
+	files := project("app", 20)
+	for p, text := range project("kucuk", 3) {
+		files[p] = text
 	}
 	bare := newRemote(t, files)
 	a, b := newClone(t, bare, "a"), newClone(t, bare, "b")
-	os.RemoveAll(a.path("projects/kucuk"))
-	for i := 0; i < 12; i++ {
-		os.Remove(a.path(fmt.Sprintf("projects/dolu/facts/n%d.md", i)))
+	settle(a, b)
+	for i := 0; i < 20; i++ { // condensed into one
+		os.Remove(a.path(fmt.Sprintf("projects/app/facts/n%d.md", i)))
 	}
-	a.write("facts/baska.md", "baska\n")
-	st := a.sync()
+	a.write("projects/app/facts/ozet.md", "ozet\n")
+	for i := 0; i < 3; i++ {
+		os.Remove(a.path(fmt.Sprintf("projects/kucuk/facts/n%d.md", i)))
+	}
+	converge(a, b)
+	if b.count("projects/app/facts/") != 1 || b.count("projects/kucuk/facts/") != 0 {
+		t.Errorf("deletions did not travel: %d %d", b.count("projects/app/facts/"), b.count("projects/kucuk/facts/"))
+	}
+	if err := os.Rename(a.path("projects/app"), a.path("projects/uyg")); err != nil {
+		t.Fatal(err)
+	}
+	converge(a, b)
+	if b.count("projects/app/") != 0 || b.count("projects/uyg/") != 4 {
+		t.Errorf("a renamed folder came back: %d %d", b.count("projects/app/"), b.count("projects/uyg/"))
+	}
+}
+
+func TestProjectRemovedOnPurpose(t *testing.T) {
+	t.Parallel()
+	bare := newRemote(t, project("app", 12))
+	a, b := newClone(t, bare, "a"), newClone(t, bare, "b")
+	settle(a, b)
+	a.write("facts/elle.md", "elle\n")
+	git(t, a.dir, "add", "-A")
+	git(t, a.dir, "commit", "-qm", "elle") // a manual commit in the same push
+	o := a.options()
+	o.Remove = "app"
+	if _, err := Run(o); err != nil {
+		t.Fatal(err)
+	}
+	converge(b, a)
+	if a.count("projects/app/") != 0 || b.count("projects/app/") != 0 || b.read("facts/elle.md") != "elle\n" {
+		t.Errorf("a=%d b=%d", a.count("projects/app/"), b.count("projects/app/"))
+	}
+}
+
+// A file could not be updated yet; somebody commits the outdated copy by hand.
+func TestManualCommitCannotRevertAnArrival(t *testing.T) {
+	t.Parallel()
+	for name, edit := range map[string]string{"outdated copy": "", "with an edit of its own": "b'nin kendi satiri burada\n"} {
+		for _, push := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, push), func(t *testing.T) {
+				t.Parallel()
+				old := lines(6, "eski")
+				bare := newRemote(t, map[string]string{"kilit/k.md": old})
+				a, b := newClone(t, bare, "a"), newClone(t, bare, "b")
+				settle(a, b)
+				a.write("kilit/k.md", strings.Replace(old, "eski satiri numara 0", "a'nin yeni bilgisi", 1))
+				a.sync()
+				release := b.block("kilit/k.md")
+				b.sync()
+				release()
+				if !strings.HasPrefix(b.read("kilit/k.md"), "eski satiri numara 0") {
+					t.Fatal("the file was updated after all; the test proves nothing")
+				}
+				if edit != "" {
+					b.write("kilit/k.md", b.read("kilit/k.md")+edit)
+				}
+				b.write("facts/x.md", "x\n")
+				git(t, b.dir, "add", "-A")
+				git(t, b.dir, "commit", "-qm", "elle")
+				if push {
+					git(t, b.dir, "push", "-q", "origin", "HEAD:master")
+				}
+				converge(b, a)
+				for _, c := range []*clone{a, b} {
+					if got := c.read("kilit/k.md"); !strings.Contains(got, "a'nin yeni bilgisi") || !strings.Contains(got, edit) || len(c.conflicts()) != 0 {
+						t.Errorf("%s: %q %v", c.name, got, c.conflicts())
+					}
+				}
+			})
+		}
+	}
+}
+
+// block makes a file impossible to replace on this platform.
+func (c *clone) block(p string) (release func()) {
+	target, mode := c.path(p), os.FileMode(0o644)
+	if runtime.GOOS != "windows" {
+		target, mode = filepath.Dir(target), 0o755
+		if os.Getuid() == 0 {
+			c.t.Skip("root writes anywhere")
+		}
+	}
+	os.Chmod(target, 0o555)
+	return func() { os.Chmod(target, mode) }
+}
+
+// What was accepted once does not hold a file again; a new value does.
+func TestOnlyNewFindingsHold(t *testing.T) {
+	t.Parallel()
+	bare := newRemote(t, map[string]string{"facts/n.md": "SECRET-eski kabul edildi\n", "projects/p/sessions/capture-log.jsonl": "SECRET-eski\n"})
+	a, b := newClone(t, bare, "a"), newClone(t, bare, "b")
+	keep := t.TempDir()
+	run := func() Status {
+		o := a.options()
+		o.KeepDir = keep
+		st, err := Run(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	a.write("facts/n.md", a.read("facts/n.md")+"masum satir\n")
+	a.write("projects/p/sessions/capture-log.jsonl", "SECRET-eski\nyeni kayit\n")
+	if st := run(); len(st.Held) != 0 {
+		t.Fatalf("held for an old finding: %v", st.Held)
+	}
+	text := a.read("facts/n.md") + "SECRET-yeni\n"
+	a.write("facts/n.md", text)
+	if st := run(); len(st.Held) != 1 {
+		t.Fatalf("new finding passed: %v", st.Held)
+	}
 	b.sync()
-	if len(st.Held) != 2 || st.Held[0].Kind() != KindDeletion {
-		t.Errorf("held = %v", st.Held)
+	if strings.Contains(b.read("facts/n.md"), "SECRET-yeni") || !strings.Contains(b.read("facts/n.md"), "masum") {
+		t.Errorf("b: %q", b.read("facts/n.md"))
 	}
-	if b.read("facts/baska.md") != "baska\n" || b.read("projects/kucuk/facts/a.md") != "a\n" || b.read("projects/dolu/facts/n3.md") != "not 3\n" {
-		t.Error("deletions travelled, or the rest did not")
+	kept, _ := os.ReadDir(keep)
+	if len(kept) != 1 {
+		t.Fatalf("kept copies: %v", kept)
 	}
-	// Moving everything elsewhere is no deletion.
-	os.MkdirAll(b.path("projects/dolu/decisions"), 0o755)
-	for i := 0; i < 20; i++ {
-		os.Rename(b.path(fmt.Sprintf("projects/dolu/facts/n%d.md", i)), b.path(fmt.Sprintf("projects/dolu/decisions/n%d.md", i)))
+	if raw, _ := os.ReadFile(filepath.Join(keep, kept[0].Name())); string(raw) != text {
+		t.Errorf("kept copy: %q", raw)
 	}
-	if st := b.sync(); len(st.Held) != 0 {
-		t.Errorf("a move was held: %v", st.Held)
+	a.write("facts/n.md", "temiz\n")
+	run()
+	a.now = func() time.Time { return time.Now().Add(keptFor + time.Hour) }
+	run()
+	if kept, _ := os.ReadDir(keep); len(kept) != 0 {
+		t.Error("not pruned")
 	}
-	// Confirmed by a person.
-	os.RemoveAll(b.path("projects/kucuk"))
-	o := b.options()
-	o.AllowDeletions = true
-	if st, err := Run(o); err != nil || len(st.Held) != 0 {
-		t.Errorf("%v %v", st, err)
+}
+
+// A merge opened by hand while a sync runs: no markers travel.
+func TestManualMergeDuringSync(t *testing.T) {
+	t.Parallel()
+	for _, at := range []string{"blobs", "merged", "push"} {
+		t.Run(at, func(t *testing.T) {
+			t.Parallel()
+			bare := newRemote(t, map[string]string{"facts/n.md": "ilk\n"})
+			a, c := newClone(t, bare, "a"), newClone(t, bare, "c")
+			settle(a, c)
+			a.write("facts/n.md", "a surumu\n")
+			a.sync()
+			c.write("facts/n.md", "c surumu\n")
+			c.write("facts/m.md", "m\n")
+			c.step = func(name string) {
+				if name == at {
+					c.step = nil
+					c.write("facts/n.md", "<<<<<<< HEAD\nc surumu\n=======\na surumu\n>>>>>>> origin/master\n")
+					c.write(".git/MERGE_HEAD", git(t, a.dir, "rev-parse", "HEAD")+"\n")
+				}
+			}
+			_, _ = Run(c.options())
+			os.Remove(c.path(".git/MERGE_HEAD")) // even if the state file is gone
+			st := c.sync()
+			a.sync()
+			if strings.Contains(a.all(), "<<<<<<<") {
+				t.Error("markers reached the other computer")
+			}
+			if len(st.Held) != 1 || st.Held[0].Kind() != KindTechnical {
+				t.Errorf("held: %v", st.Held)
+			}
+		})
 	}
-	if strings.Contains(git(t, b.dir, "ls-tree", "-r", "--name-only", "origin/master"), "kucuk") {
-		t.Error("confirmed deletion did not travel")
+}
+
+// Amend and force-push on this machine, then go on working.
+func TestOwnRewriteDoesNotWedge(t *testing.T) {
+	t.Parallel()
+	bare := newRemote(t, map[string]string{"facts/n.md": "n\n"})
+	a := newClone(t, bare, "a")
+	a.write("facts/x.md", "x\n")
+	a.sync()
+	git(t, a.dir, "commit", "-q", "--amend", "-m", "temiz")
+	git(t, a.dir, "push", "-q", "--force", "origin", "HEAD:master")
+	a.write("facts/y.md", "y\n")
+	if st := a.sync(); st.Unpushed != 0 {
+		t.Errorf("%+v", st)
 	}
 }
 
@@ -206,16 +454,9 @@ func TestUnwritableFileIsReported(t *testing.T) {
 	b.write("kilit/k.md", "yeni\n")
 	b.write("facts/n.md", "yeni\n")
 	b.sync()
-	lock, unlock := a.path("kilit/k.md"), os.FileMode(0o644)
-	if runtime.GOOS != "windows" {
-		lock, unlock = a.path("kilit"), 0o755
-		if os.Getuid() == 0 {
-			t.Skip("root writes anywhere")
-		}
-	}
-	os.Chmod(lock, 0o555)
+	release := a.block("kilit/k.md")
 	st := a.sync()
-	os.Chmod(lock, unlock)
+	release()
 	if len(st.Held) != 1 || st.Held[0].Path != "kilit/k.md" || st.Held[0].Kind() != KindTechnical || a.read("facts/n.md") != "yeni\n" {
 		t.Errorf("held = %v", st.Held)
 	}

@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 
-	"github.com/Xeressa7/agent-context/go/internal/store"
+	"github.com/Xeressa7/agent-context/go/internal/core"
 )
 
 // ScanOptions configures `ctx scan-history`.
@@ -75,8 +76,8 @@ func ScanHistory(env Env, opts ScanOptions) int {
 		oids = append(oids, oid)
 	}
 	sort.Strings(oids)
-	// Thousands of revisions: share them between the processors.
-	workers := runtime.NumCPU()
+	// Thousands of revisions: share the work.
+	workers := runtime.GOMAXPROCS(0)
 	parts := make([]map[string]*historyFinding, workers)
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
@@ -89,12 +90,11 @@ func ScanHistory(env Env, opts ScanOptions) int {
 				mine = append(mine, oids[i])
 			}
 			parts[w] = map[string]*historyFinding{}
-			rules := fileRules(memory)
 			errs[w] = readObjects(memory, mine, func(oid string, data []byte) {
+				hits := gateFindings(data)
 				for path := range paths[oid] {
-					for _, h := range rules("", path, data) {
-						sum := sha256.Sum256([]byte(h.value))
-						ref := h.rule + "@" + path + "#" + hex.EncodeToString(sum[:4])
+					for _, h := range hits {
+						ref := h.rule + "@" + path + "#" + digest(h.value)
 						f := parts[w][ref]
 						if f == nil {
 							f = &historyFinding{Ref: ref, Kind: h.rule, Path: path}
@@ -135,50 +135,27 @@ func ScanHistory(env Env, opts ScanOptions) int {
 	return 0
 }
 
-type fileHit struct {
-	rule, value string
-	personal    bool
+var nationalID = regexp.MustCompile(`[1-9][0-9]{10}`)
+
+// gateFindings is what keeps a file, or a history, out of the shared memory:
+// credentials and valid national ID numbers. The repository is one person's
+// own and private; e-mail addresses, phone and account numbers in it are only
+// mentioned by validation.
+func gateFindings(data []byte) []secretHit {
+	text := decodeText(data)
+	out := findSecrets(text)
+	ids := piiPattern{re: nationalID, digitEdges: true, verify: core.TCKNValid}
+	for _, id := range ids.find(text) {
+		out = append(out, secretHit{nationalIDRule, id})
+	}
+	return out
 }
 
-// fileRules applies the detectors to one file of a memory; root is the
-// memory's folder below dir. Personal data is searched where notes and state
-// files live; the folders a memory declares as "not notes" (the user's own
-// profile) are checked for secrets only.
-func fileRules(dir string) func(root, rel string, data []byte) []fileHit {
-	type rules struct {
-		patterns []piiPattern
-		skip     map[string]bool
-	}
-	cache := map[string]rules{}
-	return func(root, rel string, data []byte) []fileHit {
-		r, ok := cache[root]
-		if !ok {
-			config := store.MemoryConfig(filepath.Join(dir, filepath.FromSlash(root)))
-			r = rules{patterns: piiPatterns(config.List("pii_profiles")), skip: map[string]bool{}}
-			for _, d := range config.List("skip_dirs") {
-				r.skip[strings.Trim(d, "/")] = true
-			}
-			cache[root] = r
-		}
-		text, ok := decodeText(data)
-		if !ok {
-			return nil // binary
-		}
-		var out []fileHit
-		for _, h := range findSecrets(text) {
-			out = append(out, fileHit{rule: h.rule, value: h.value})
-		}
-		top, _, nested := strings.Cut(rel, "/")
-		ext := strings.ToLower(filepath.Ext(rel))
-		if nested && !r.skip[top] && (ext == ".md" || ext == ".jsonl") {
-			for _, p := range r.patterns {
-				for _, value := range p.find(text) {
-					out = append(out, fileHit{rule: p.name, value: value, personal: true})
-				}
-			}
-		}
-		return out
-	}
+const nationalIDRule = "kimlik numarasi"
+
+func digest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:4])
 }
 
 // readObjects streams blobs out of a repository in one process.

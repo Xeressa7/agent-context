@@ -20,25 +20,25 @@ type secretRule struct {
 	ok   func(value string) bool
 }
 
-// assigned matches `NAME = value` in prose, YAML, JSON, shell and Markdown; the
-// word may be the tail of a longer name (GITHUB_TOKEN, DB_PASSWORD).
+// assigned matches `NAME = value` in prose, YAML, JSON, shell, Markdown and
+// table cells; words may stand anywhere in the name (STRIPE_SECRET_KEY).
 func assigned(words string) *regexp.Regexp {
 	const wrap = "[ \\t\"'`*]*"
-	return regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])[\p{L}\p{N}_.-]*(?:` + words + `)` + wrap + `[:=]` + wrap +
+	return regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])[\p{L}\p{N}_.-]*(?:` + words + `)[\p{L}\p{N}_.-]*` + wrap + `[:=|]` + wrap +
 		"([^\\s\"'`,;|)\\]}]+)")
 }
 
 var secretRules = []secretRule{
 	{"ozel anahtar blogu", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----\s*\S`), nil},
-	{"github anahtari", regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`), notRepeated},
-	{"anthropic anahtari", regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{16,})`), hasDigit},
-	{"sk- anahtari", regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{20,})`), hasDigit},
-	{"aws anahtari", regexp.MustCompile(`\b((?:AKIA|ASIA)[0-9A-Z]{16})\b`), notRepeated},
-	{"jwt", regexp.MustCompile(`\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})`), notRepeated},
-	{"bearer", regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9+/=_.~-]{20,})`), hasDigit},
+	// Tokens recognisable by their own shape.
+	{"erisim anahtari", regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|` +
+		`[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|xox[a-z]-[A-Za-z0-9-]{16,}|` +
+		`glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|\d{8,10}:AA[A-Za-z0-9_-]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})`), hasDigit},
+	{"yetki basligi", regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+([A-Za-z0-9+/=_.~-]{16,})`), looksRandom},
 	{"parolali adres", regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:([^\s/@]{4,})@`), isPassword},
+	{"komutta parola", regexp.MustCompile(`(?i)\bcurl\b[^\n]*?\s(?:-u|--user)[ =]*["']?[^\s:"']+:([^\s"']{4,})`), isPassword},
 	{"atanmis parola", assigned(`password|passwd|pwd|parola|[şs][iıİ]fre`), isPassword},
-	{"atanmis anahtar", assigned(`api[_-]?key|access[_-]?key|secret|token`), isKey},
+	{"atanmis anahtar", assigned(`secret|token|key`), isKey},
 }
 
 type secretHit struct{ rule, value string }
@@ -64,11 +64,11 @@ func findSecrets(text string) []secretHit {
 }
 
 func hasDigit(v string) bool {
-	return strings.ContainsAny(v, "0123456789") && notRepeated(v)
+	return strings.ContainsAny(v, "0123456789") && varied(v)
 }
 
-// notRepeated rejects "ghp_xxxxxxxx…".
-func notRepeated(v string) bool {
+// varied rejects "ghp_xxxxxxxx…".
+func varied(v string) bool {
 	distinct := map[rune]bool{}
 	for _, r := range v[len(v)*2/5:] {
 		distinct[r] = true
@@ -77,36 +77,53 @@ func notRepeated(v string) bool {
 }
 
 var (
-	secretPlaceholder = regexp.MustCompile(`(?i)\*{3}|x{4}|\.\.\.|…|^<|^\$|\$\{|\$\(|\{\{|^%\w+%|^\w[\w.]*\(|^your[_-]`)
+	secretPlaceholder = regexp.MustCompile(`(?i)\*{3}|x{4}|\.\.\.|…|^<|^\$|\$\{|\$\(|\{\{|^%\w+%|^\w[\w.]*\(|^your[_-]|^1password$`)
 	secretReference   = regexp.MustCompile(`(?i)^(?:os\.|process\.|env[.:]|settings\.|config\.|secrets?\.|self\.|https?://|[~./\\]|[a-z]:\\)`)
 	identifier        = regexp.MustCompile(`^[\p{L}_.:/-]+$`)
 	letterRun         = regexp.MustCompile(`^[A-Za-z]{16,}$`)
 	dateOrNumber      = regexp.MustCompile(`^(?:\d{4}-\d\d-\d\d.*|\d{1,5}|\d+(?:[.,:]\d+)+)$`)
+	longHex           = regexp.MustCompile(`^0x[0-9a-fA-F]{40,}$`)
 )
 
-// isValue tells a stated value from a placeholder, a reference to a variable
-// or a word of the sentence. A long unbroken run of letters may be a value.
-func isValue(v string) bool {
+// isPassword tells a stated password from a placeholder, a reference to a
+// variable or a word of the sentence.
+func isPassword(v string) bool {
+	v = strings.TrimRight(v, ".:=")
 	if secretPlaceholder.MatchString(v) || secretReference.MatchString(v) || dateOrNumber.MatchString(v) {
 		return false
 	}
-	return !identifier.MatchString(v) || letterRun.MatchString(v)
+	return len([]rune(v)) >= 6 && (!identifier.MatchString(v) || letterRun.MatchString(v))
 }
 
-func isPassword(v string) bool {
-	v = strings.TrimRight(v, ".:=")
-	return len([]rune(v)) >= 6 && isValue(v)
-}
-
-// isKey is stricter: "token: 200k" and "secret: v2" are ordinary notes.
+// isKey is stricter, because "key" and "token" are everyday words: "token:
+// 200k", "secret: prod/db-v2" and "design token: color-500" are ordinary notes.
 func isKey(v string) bool {
-	v = strings.TrimRight(v, ".:=")
-	return len(v) >= 12 && isValue(v) && strings.IndexFunc(v, unicode.IsLetter) >= 0
+	return longHex.MatchString(v) || (!secretPlaceholder.MatchString(v) && (letterRun.MatchString(v) || looksRandom(v)))
 }
 
-// decodeText returns a file's text; UTF-16 (Windows exports) is converted.
-// ok is false for binary content.
-func decodeText(data []byte) (string, bool) {
+// looksRandom: a long run that mixes letters and digits, or both cases and
+// digits across the whole value. Words joined by dashes do not qualify.
+func looksRandom(v string) bool {
+	mixed := func(s string) (upper, lower, digit bool) {
+		for _, r := range s {
+			upper = upper || unicode.IsUpper(r)
+			lower = lower || unicode.IsLower(r)
+			digit = digit || unicode.IsDigit(r)
+		}
+		return
+	}
+	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return strings.ContainsRune("-_/.:,+=", r) }) {
+		if u, l, d := mixed(part); len(part) >= 12 && d && (u || l) && varied(part) {
+			return true
+		}
+	}
+	u, l, d := mixed(v)
+	return len(v) >= 20 && u && l && d && varied(v) && !secretReference.MatchString(v)
+}
+
+// decodeText returns a file's text. UTF-16 (Windows exports) is converted; a
+// stray NUL must not hide the rest, so NULs are dropped from anything else.
+func decodeText(data []byte) string {
 	var order binary.ByteOrder
 	switch {
 	case bytes.HasPrefix(data, []byte{0xff, 0xfe}):
@@ -117,28 +134,24 @@ func decodeText(data []byte) (string, bool) {
 		head := data[:min(len(data), 4096)]
 		even, odd := 0, 0
 		for i, b := range head {
-			if b == 0 {
-				if i%2 == 0 {
-					even++
-				} else {
-					odd++
-				}
+			if b == 0 && i%2 == 0 {
+				even++
+			} else if b == 0 {
+				odd++
 			}
 		}
 		switch {
-		case even+odd == 0:
-			return string(data), true
 		case odd > len(head)/4 && even < len(head)/50+1:
 			order = binary.LittleEndian
 		case even > len(head)/4 && odd < len(head)/50+1:
 			order = binary.BigEndian
 		default:
-			return "", false
+			return string(bytes.ReplaceAll(data, []byte{0}, nil))
 		}
 	}
 	units := make([]uint16, len(data)/2)
 	for i := range units {
 		units[i] = order.Uint16(data[2*i:])
 	}
-	return string(utf16.Decode(units)), true
+	return string(utf16.Decode(units))
 }

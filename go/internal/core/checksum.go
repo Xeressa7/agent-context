@@ -72,3 +72,25 @@ func IBANValid(raw string) bool {
 	}
 	return n.Mod(n, big.NewInt(97)).Int64() == 1
 }
+
+// TCKNValid checks a Turkish national ID number: the last two of its eleven
+// digits are computed from the others, so a random number rarely passes.
+func TCKNValid(s string) bool {
+	if len(s) != 11 || s[0] == '0' {
+		return false
+	}
+	odd, even, sum := 0, 0, 0
+	for i := range 10 {
+		d := int(s[i] - '0')
+		if d < 0 || d > 9 {
+			return false
+		}
+		switch sum += d; {
+		case i < 9 && i%2 == 0:
+			odd += d
+		case i < 9:
+			even += d
+		}
+	}
+	return ((odd*7-even)%10+10)%10 == int(s[9]-'0') && sum%10 == int(s[10]-'0')
+}

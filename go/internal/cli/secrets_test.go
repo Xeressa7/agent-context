@@ -19,6 +19,9 @@ func TestFindSecrets(t *testing.T) {
 		`{"client_secret": "` + body + `"}`, "Authorization: Bearer " + jwt, "bearer " + body, jwt,
 		"-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaC1rZXk", "-----BEGIN " + "PRIVATE KEY-----\nMIIE",
 		"postgres://app:s3cr3tpw@db.example.com/x",
+		"STRIPE_SECRET_KEY=" + body, "sk_live_" + body, "PRIVATE_KEY=0x" + strings.Repeat("4f", 32), "aws_secret_access_key = " + body,
+		"AIza" + "SyD" + body, "xoxb-" + "123456789012-" + body, "glpat-" + body[:20], "npm_" + body + "x9", "bot 123456789:AA" + "F" + body,
+		"sunucu şifresi: Hunter2x", "parolası: Hunter2x9", "| password | Hunter2x9 |", "curl -u admin:Hunter2x9 https://x", "Authorization: Basic " + body + "==",
 	} {
 		if len(findSecrets(text)) == 0 {
 			t.Errorf("missed: %s", text)
@@ -31,7 +34,9 @@ func TestFindSecrets(t *testing.T) {
 		"token: 200k", "sifre: en az 8 karakter", "sifre: kullanici belirler", "secret: v2", "password: 2026-12-26",
 		"token: refresh_token_service", "password: getpass()", "sk-learn-tabanli-siniflandirma-modeli", "https://github.com/me/repo",
 		"`token`: istemci uretir", "parola: ****", "pwd: /home/me/x1", "token: https://x.example/a1b2c3d4e5",
-		`sifre=gonder="x"`, `token=access_token="x"`,
+		"parola: boş olamaz", "şifresi: yoneticide", "secret: ~/.config/x/key.json", "commit 0123456789abcdef", "sifre: 1Password icinde",
+		"token: session-2026-12-01-abc", "accessToken = getToken(user1)", "design token: color-primary-500", "secret: prod/db-password-v2",
+		"api_key: OPENAI_API_KEY_2", "| parola | en az 8 karakter |", "| key | value |", "cache key: user:42:profile", `sifre=gonder="x"`, `token=access_token="x"`,
 	} {
 		if hits := findSecrets(text); len(hits) != 0 {
 			t.Errorf("false alarm (%s): %s", hits[0].rule, text)
@@ -57,12 +62,11 @@ func TestSecretsInUTF16(t *testing.T) {
 		for _, u := range utf16.Encode([]rune(text)) {
 			raw = append(raw, byte(u), byte(u>>8))
 		}
-		got, ok := decodeText(raw)
-		if !ok || got != text || len(findSecrets(got)) != 1 {
-			t.Errorf("bom=%v: %q %v", bom, got, ok)
+		if got := decodeText(raw); got != text || len(findSecrets(got)) != 1 {
+			t.Errorf("bom=%v: %q", bom, got)
 		}
 	}
-	if _, ok := decodeText([]byte{0, 1, 2, 0, 0, 0, 9, 0, 0, 0, 0, 7}); ok {
-		t.Error("binary taken for text")
+	if got := decodeText([]byte("x\x00y\nparola: Kedi1234\n")); len(findSecrets(got)) != 1 {
+		t.Errorf("a NUL hides the rest: %q", got)
 	}
 }

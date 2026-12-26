@@ -17,7 +17,12 @@ var errFirstPush = &problem{KindFirstPush, "ilk gonderimin gecmisinde gizli bilg
 // unpublished commits are replaced by one commit without it; the originals
 // stay under refs/ctx/withheld and the files stay on disk.
 func (s *session) gate(remote string) error {
-	if s.opts.Scan == nil || s.head == remote {
+	if remote != "" {
+		if err := s.undoManualWipe(remote); err != nil {
+			return err
+		}
+	}
+	if s.opts.Scan == nil {
 		return nil
 	}
 	args := []string{"rev-list", "--objects", "--filter=object:type=blob", "--filter-provided-objects", s.head, "--not", "--glob=" + approvedRefs}
@@ -40,9 +45,28 @@ func (s *session) gate(remote string) error {
 	if err != nil {
 		return err
 	}
+	shared := strings.Fields(s.value("for-each-ref", "--format=%(objectname)", approvedRefs))
+	if remote != "" {
+		shared = append(shared, remote)
+	}
 	bad := map[string]bool{}
 	for oid, content := range data {
-		if len(content) > maxFile || len(s.opts.Scan(paths[oid], content)) > 0 {
+		if len(content) <= maxFile && len(s.opts.Scan(paths[oid], content)) == 0 {
+			continue
+		}
+		var earlier [][]byte
+		for _, commit := range shared {
+			t, err := s.tree(commit)
+			if err != nil {
+				return err
+			}
+			old, err := s.blob(t[paths[oid]].oid)
+			if err != nil {
+				return err
+			}
+			earlier = append(earlier, old)
+		}
+		if len(content) > maxFile || len(newFindings(s.opts.Scan, paths[oid], content, earlier...)) > 0 {
 			bad[oid] = true
 		}
 	}

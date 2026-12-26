@@ -124,7 +124,7 @@ class ImportTest(unittest.TestCase):
         write(self.source / "facts/a.md", "api_key: abcdefghijklmnop12345\n")
         git(self.source, "add", "-A")
         git(self.source, "commit", "-q", "-m", "oops")
-        write(self.source / "facts/a.md", "veli@example.com\n")
+        write(self.source / "facts/a.md", "veli 10000000146\n")
         git(self.source, "commit", "-qam", "gone, but not from history")
         self.assertEqual(self.run_import(), 1)
         self.assertFalse((self.shared / "projects").exists())
@@ -133,6 +133,23 @@ class ImportTest(unittest.TestCase):
         self.assertNotIn("abcdefgh", " ".join(refs))
         self.assertEqual(self.run_import("--accept", refs[0]), 1)
         self.assertEqual(self.run_import("--accept", refs[0], "--accept", refs[1]), 0)
+
+    def test_names_what_it_does_not_carry(self):
+        s, up = self.source, self.source.parent / "up.git"
+        git(s, "clone", "-q", "--bare", str(s), str(up))
+        git(s, "remote", "add", "origin", str(up))
+        git(s, "fetch", "-q", "origin")
+        git(s, "branch", "-q", "--set-upstream-to=origin/master")
+        git(s, "branch", "yan")
+        git(s, "reset", "-q", "--hard", "HEAD~1")
+        write(s / ".git/info/exclude", "yerel.md\n")
+        write(s / "yerel.md", "x\n")
+        write(s / "facts/yeni ad.md", "zula\n")
+        git(s, "stash", "-q")
+        args = [str(s), "--shared", str(self.shared), "--ctx", str(CTX), "--dry-run"]
+        out = subprocess.run([sys.executable, im.__file__, *args], capture_output=True, env=ENV).stderr.decode("utf-8", "replace")
+        for want in ("1 commit(s) of its upstream", "stash: stash@{0}", "branch: yan", "ignored file: yerel.md"):
+            self.assertIn(want, out)
 
     def test_changed_history_is_noticed(self):
         self.assertEqual(self.run_import(), 0)

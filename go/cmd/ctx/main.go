@@ -37,7 +37,7 @@ Kullanim:
   ctx recap [--repo YOL]      (devam sorusu: proje durumu + kisisel kimlik paketi)
   ctx sync                    (ortak hafizayi diger bilgisayarlarla esitle; normalde arka planda kendisi kosar)
   ctx project [--name AD]     (bu git projesine ortak hafizada klasor ac)
-  ctx project add-remote ADRES...  (baska bir depoyu ayni projeye bagla)
+  ctx project add-remote ADRES... | remove ID | adopt DIZIN --backup DIZIN [--apply|--undo]
   ctx schedule install|remove [--dry-run]  (iki dakikada bir arka plan esitlemesi)
   ctx rule "kural — gerekce"  (kisisel kurala ekle; ~/.claude/CLAUDE.md importuyla her oturumda)
 
@@ -57,6 +57,11 @@ func run(env cli.Env, args []string) int {
 		return 2
 	}
 
+	switch args[0] {
+	case "sync", "tick", "version", "install", "self-update", "schedule", "help", "-h", "--help":
+	default:
+		cli.RepairShared()
+	}
 	switch args[0] {
 	case "search":
 		return runSearch(env, args[1:])
@@ -89,7 +94,6 @@ func run(env cli.Env, args []string) int {
 		opts := cli.SyncOptions{}
 		fs.BoolVar(&opts.Quiet, "quiet", false, "hicbir sey yazma (kancalar)")
 		fs.DurationVar(&opts.Delay, "delay", 0, "baslamadan once bekle")
-		fs.BoolVar(&opts.AllowDeletions, "allow-deletions", false, "tutulan toplu silmeleri onayla")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
@@ -101,15 +105,25 @@ func run(env cli.Env, args []string) int {
 		opts := cli.ProjectOptions{}
 		fs.StringVar(&opts.Repo, "repo", "", "projenin dizini")
 		fs.StringVar(&opts.Name, "name", "", "gorunen ad (varsayilan: depo adi)")
+		adopt := cli.AdoptOptions{}
+		fs.StringVar(&adopt.Backup, "backup", "", "[adopt] eski klasorun tasinacagi dizin")
+		fs.BoolVar(&adopt.Apply, "apply", false, "[adopt] tasi ve bagla (yoksa yalniz denetler)")
+		fs.BoolVar(&adopt.Undo, "undo", false, "[adopt] geri al")
 		flags, rest := reorder(fs, args[1:])
 		if err := fs.Parse(flags); err != nil {
 			return 2
 		}
-		if len(rest) > 1 && rest[0] == "add-remote" {
+		switch {
+		case len(rest) > 1 && rest[0] == "add-remote":
 			return cli.ProjectAddRemote(env, opts, rest[1:])
+		case len(rest) == 2 && rest[0] == "remove":
+			return cli.ProjectRemove(env, rest[1])
+		case len(rest) == 2 && rest[0] == "adopt":
+			adopt.Project = rest[1]
+			return cli.ProjectAdopt(env, adopt)
 		}
 		if len(rest) > 0 {
-			fmt.Fprintln(os.Stderr, "Kullanim: ctx project [--name AD] | ctx project add-remote <adres>...")
+			fmt.Fprintln(os.Stderr, "Kullanim: ctx project [--name AD] | add-remote <adres>... | remove <id> | adopt <proje-dizini> --backup <dizin> [--apply | --undo]")
 			return 2
 		}
 		return cli.ProjectCreate(env, opts)

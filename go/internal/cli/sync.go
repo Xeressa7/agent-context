@@ -31,12 +31,11 @@ const (
 type SyncOptions struct {
 	Quiet bool
 	Delay time.Duration
-	// AllowDeletions confirms deletions that were held back.
-	AllowDeletions bool
 }
 
 func syncerOptions(memory string) syncer.Options {
-	return syncer.Options{Dir: memory, Scan: memoryScanner(memory), DirLock: withFlushLock,
+	return syncer.Options{Dir: memory, Scan: scanFile, DirLock: withFlushLock,
+		KeepDir: filepath.Join(brain.StateDir(), "held"),
 		Overwrites: func(before, after []byte) bool {
 			return len(overwrittenTours(string(before), string(after))) > 0
 		}}
@@ -62,7 +61,6 @@ func Sync(env Env, opts SyncOptions) int {
 	time.Sleep(opts.Delay)
 	so := syncerOptions(memory)
 	so.Wait = 30 * time.Second
-	so.AllowDeletions = opts.AllowDeletions
 	status, err := runSync(so)
 	if opts.Quiet {
 		return 0 // the outcome is recorded; the health check and hooks show it
@@ -102,24 +100,34 @@ func Tick() int {
 
 func syncOff() bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(syncEnv)), "off") }
 
-// memoryScanner is the gate: the same detectors validation uses, on one file.
-func memoryScanner(memory string) syncer.ScanFunc {
-	rules := fileRules(memory)
-	return func(path string, data []byte) []syncer.Reason {
-		root := syncer.MemoryRoot(path)
-		var out []syncer.Reason
-		for _, h := range rules(root, strings.TrimPrefix(strings.TrimPrefix(path, root), brain.ConflictsDir+"/"), data) {
-			kind := syncer.KindSecret
-			if h.personal {
-				kind = syncer.KindPersonal
-			}
-			out = append(out, syncer.Reason{Kind: kind, Text: h.rule})
+// scanFile is the gate for one file.
+func scanFile(_ string, data []byte) []syncer.Reason {
+	var out []syncer.Reason
+	for _, h := range gateFindings(data) {
+		kind := syncer.KindSecret
+		if h.rule == nationalIDRule {
+			kind = syncer.KindPersonal
 		}
-		return out
+		out = append(out, syncer.Reason{Kind: kind, Text: h.rule, Value: digest(h.value)})
 	}
+	return out
 }
 
 // ---------------------------------------------------------------- triggers
+
+// RepairShared puts a wiped folder of the shared memory back. It runs before
+// every command: whatever reads or creates files next must find the real ones.
+func RepairShared() {
+	memory := store.GlobalMemory()
+	if memory == "" {
+		return
+	}
+	if dir := brain.Physical(memory); syncer.Configured(dir) && syncer.LooksWiped(dir) {
+		so := syncerOptions(memory)
+		so.Wait = 5 * time.Second
+		_ = syncer.Repair(so)
+	}
+}
 
 func canSync() bool {
 	if syncOff() || os.Getenv(flushRecursionEnv) != "" {
