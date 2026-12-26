@@ -355,6 +355,7 @@ const (
 	KindBranch     = "branch"
 	KindUnfinished = "unfinished"
 	KindHistory    = "history"
+	KindFirstPush  = "first-push"
 	KindOther      = "other"
 )
 

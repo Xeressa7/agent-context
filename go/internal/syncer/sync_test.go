@@ -386,3 +386,22 @@ func TestImportedHistoryIsNotJudgedAgain(t *testing.T) {
 	a.sync()
 	git(t, a.dir, "merge-base", "--is-ancestor", head, "origin/master")
 }
+
+// A fresh remote for an old local memory: nothing is rewritten or pushed, and
+// the person hears about it.
+func TestFirstPushWithSecretStops(t *testing.T) {
+	t.Parallel()
+	bare := newRemote(t, nil)
+	a := newClone(t, bare, "a")
+	empty := filepath.Join(t.TempDir(), "empty.git")
+	git(t, a.dir, "init", "-q", "--bare", empty)
+	a.write("facts/s.md", "SECRET-abc\n")
+	git(t, a.dir, "add", "-A")
+	git(t, a.dir, "commit", "-q", "--no-verify", "-m", "manual")
+	git(t, a.dir, "remote", "set-url", "origin", empty)
+	git(t, a.dir, "update-ref", "-d", "refs/remotes/origin/master")
+	st, err := Run(a.options())
+	if err == nil || !st.NeedsAttention(time.Now()) || git(t, empty, "for-each-ref") != "" {
+		t.Errorf("%+v %v", st, err)
+	}
+}

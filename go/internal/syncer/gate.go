@@ -6,11 +6,11 @@ import (
 	"strings"
 )
 
-// approvedRefs mark histories a person imported on purpose. They were already
-// published elsewhere, so the gate does not re-judge their old revisions.
+// approvedRefs mark histories the import tool brought in. It scans every
+// revision and wants each finding accepted, so they are not judged again here.
 const approvedRefs = "refs/ctx/approved"
 
-var errFirstPush = errors.New("ilk gonderimin gecmisinde gizli bilgi gorunumlu icerik var; elle bakilmali")
+var errFirstPush = &problem{KindFirstPush, "ilk gonderimin gecmisinde gizli bilgi gorunumlu icerik var"}
 
 // gate checks everything a push would publish, however it got into the
 // history: a manual commit, a merge or a rename. When something is found, the

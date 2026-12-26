@@ -39,6 +39,14 @@ func TestFindSecrets(t *testing.T) {
 	}
 }
 
+func TestHandoffMasksTheSameNames(t *testing.T) {
+	for _, text := range []string{"DB_PASSWORD=hunter2", "sifre: elma12 kullan", "Parola = elma12", "token: elma12"} {
+		if got := redactPrompt(text); strings.Contains(got, "hunter2") || strings.Contains(got, "elma12") {
+			t.Errorf("%q -> %q", text, got)
+		}
+	}
+}
+
 func TestSecretsInUTF16(t *testing.T) {
 	text := "başlık\nparola: Kedi1234\n"
 	for _, bom := range []bool{true, false} {
