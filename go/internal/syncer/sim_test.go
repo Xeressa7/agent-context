@@ -220,7 +220,9 @@ func (w *world) act(c *clone) {
 				main = ""
 			}
 			w.touch(c, k.Original, main+c.read(k.Copy))
-			c.write(k.Original, main+"\nreconciled\n"+c.read(k.Copy))
+			// Named, so that two clones doing the same are not taken for one that
+			// has seen the other's work.
+			c.write(k.Original, main+"\nreconciled on "+c.name+"\n"+c.read(k.Copy))
 			os.Remove(c.path(k.Copy))
 			w.log("%s reconciles %s", c.name, k.Copy)
 		}
