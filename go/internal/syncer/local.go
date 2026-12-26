@@ -373,7 +373,7 @@ func (s *session) guardDeletions(edits []edit, head tree) []edit {
 	}
 	held := map[string]bool{}
 	for root, c := range counts {
-// Without an identity file the folder is not a project, just notes.
+		// Without an identity file the folder is not a project, just notes.
 		id, isProject := head[root+brain.ProjectFile]
 		whole := root != "" && isProject && gone[root+brain.ProjectFile] && !alive[id.oid]
 		if whole || (c.lostNotes >= massDeletion && c.lostNotes*100 > c.notes*massDeletionShare) {
