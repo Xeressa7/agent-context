@@ -10,3 +10,6 @@ go/ctx.exe
 bin/ctx.exe
 bin/ctx.bin
 /.memory/
+
+# scripts/release.py output
+/dist/

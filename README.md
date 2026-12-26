@@ -17,14 +17,21 @@ Standart: [`SPEC.md`](SPEC.md) · Sürüm: `VERSION` · Bağımlılık: **yok**
 
 ## Kurulum
 
+[`latest-build`](https://github.com/Xeressa7/agent-context/releases/tag/latest-build)
+yayınından platformun dosyasını indir ve kendini kurmasını söyle (`go` gerekmez):
+
 ```sh
-git clone <bu-repo> ~/.agent-context
-cd ~/.agent-context && go build -o bin/ctx.bin ./go/cmd/ctx
-# PATH'e: ~/.agent-context/bin
+chmod +x ctx-<build>-linux-amd64 && ./ctx-<build>-linux-amd64 install   # Windows: ctx-<build>-windows-amd64.exe install
+# PATH'e: ~/.local/share/agent-memory/bin
 
 ctx bootstrap --global                  # kişisel katman (bir kez, makine başına)
 cd <proje> && ctx bootstrap --project <ad>   # proje hafızası (proje başına)
 ```
+
+Canlı kurulum `${XDG_DATA_HOME:-~/.local/share}/agent-memory/bin/` altındadır ve geliştirme
+checkout'undan ayrıdır. Eski `~/.agent-context/bin/ctx` yolu çalışmaya devam eder: canlı
+kurulum varsa onu koşar. Kaynaktan kurmak için `go build -o bin/ctx.bin ./go/cmd/ctx`
+(Windows: `bin/ctx.exe`), sonra o binary ile `install`.
 
 ## İki katman — bir oturum ne görür
 
@@ -56,15 +63,21 @@ gösterir). Ayrıntı: [`SPEC.md`](SPEC.md) "Genel katman".
 
 ## Güncelleme
 
+Kendiliğinden olur: oturum kapanışında, en çok 6 saatte bir (hatadan sonra 30 dakika),
+arka planda ve sessizce. `master`'a giren her değişikliği CI test eder, geçerse
+`latest-build` yayınına koyar; canlı binary oradan yalnız **ileri** gider. İndirilen dosya
+boyut + SHA-256 ile doğrulanır, bir kez çalıştırılıp beklenen build olduğu görülür, sonra
+eskisinin yerine geçer; geçemezse eskisi geri konur.
+
 ```sh
-ctx self-update --check   # yalnız bakar: güncel mi, kaç commit geride
-ctx self-update           # fetch + fast-forward; kirli ağaçta DURUR
+ctx version               # hangi build
+ctx self-update --check   # yalnız bakar
+ctx self-update           # beklemeden şimdi güncelle
+ctx doctor                # canlı build, son başarılı denetim, son hata
 ```
 
-Kurallar: kirli çalışma ağacında güncellenmez (önce commit/stash), derleme
-otomatik yapılmaz — `go build -o bin/ctx.bin ./go/cmd/ctx` (Windows'ta `bin/ctx.exe`;
-`ctx doctor` bayatlığı gösterir). Bakımcı sürüm paketi için
-`python scripts/release.py` (zip + SHA-256, `dist/` altına).
+`CTX_NO_UPDATE=1` güncellemeyi kapatır. `CTX_DEV=1` ile `bin/ctx` canlı kurulumu atlayıp
+checkout'un kendi derlemesini koşar; checkout'un binary'si asla kendini değiştirmez.
 
 Yeni bir projede, proje kökünde:
 
@@ -108,6 +121,7 @@ alias olarak çalışmaya devam eder; yardım metninde görünmez.
 | `ctx close --note <yol>` / `--none "<gerekçe>"` | Oturumu capture kararıyla kapatır |
 | `ctx migrate` | Eski `lifecycle` alanını `status` + `scope`'a çevirir |
 | `ctx doctor` | Kurulum sağlığı |
+| `ctx install` / `ctx self-update [--check]` / `ctx version [--json]` | Canlı kurulum, güncelleme, build kimliği |
 | `ctx init` / `ctx bootstrap` | Yeni proje kurulumu |
 | `ctx bootstrap --global` | Her yerde görünen kişisel hafıza (`~/.memory`, genel katman — SPEC "Genel katman"); cwd'ye yazmaz |
 | `--layer proje\|genel` | `search` · `index` · `validate` · `close`'ta katman seçer; varsayılan birincil katman (proje içinde proje) |
@@ -212,17 +226,19 @@ değiştirmedi ve şablonları taşıyan tek dosyalık bir binary kazandırdı �
 bir şablon kopyası tutmak, bu aracın önlemek için var olduğu şeyin ta kendisi
 olurdu.
 
-**Her şey Go'da:** on bir komut (`search` · `index` · `validate` · `doctor` ·
-`close` · `init` · `migrate` · `bootstrap` · `preferences` · `self-update`) ve
+**Her şey Go'da:** komutlar (`search` · `index` · `validate` · `doctor` ·
+`close` · `init` · `migrate` · `bootstrap` · `preferences` · `self-update` …) ve
 oturum kancaları (`ctx hook index` · `ctx hook capture-check` · `ctx hook flush`).
 Go **kanoniktir**: değişiklik oraya yazılır, `go test ./...` güncellenir.
 Python sürümü emekli (aşağıda).
 
 ### Tek giriş noktası: `bin/ctx`
 
-Çağıran taraf detaya girmez: `bin/ctx` (ve Windows'ta `bin/ctx.bat`) derlenmiş
-`bin/ctx.bin`'i (Windows'ta `bin/ctx.exe`) koşar. Kancalar, `pre-commit` ve `settings.json` hep
-sarmalayıcıyı çağırır.
+Çağıran taraf detaya girmez: `bin/ctx` (ve Windows'ta `bin/ctx.bat`) canlı kurulumu, o
+yoksa checkout'ta derlenmiş `bin/ctx.bin`'i (Windows'ta `bin/ctx.exe`) koşar. Canlı kurulum
+varken `bootstrap` kancalara onun `ctx` yolunu yazar (Windows'ta küçük bir başlatıcı: yarıda ölen
+güncellemeden sonra eski binary'yi koşar); `pre-commit` yolu her koşumda
+kendisi çözer (canlı → `bin/ctx`), çünkü hafıza deposu makineler arasında gezer.
 
 ```sh
 go build -o bin/ctx.bin ./go/cmd/ctx    # kurulumun parçası (Windows: bin/ctx.exe); binary repoda durmaz (gitignore)
@@ -289,5 +305,4 @@ düzeltildi:
    ediliyordu.
 
 **Python emekli edildi:** `bin/ctx.py` silindi, parite testleri görevini tamamlayıp
-kaldırıldı, davranış Go testlerinde kilitli. Kurulum `go` gerektirir
-(`go build` yukarıda); sarmalayıcı binary yoksa temiz hata verir.
+kaldırıldı, davranış Go testlerinde kilitli. Sarmalayıcı binary yoksa temiz hata verir.

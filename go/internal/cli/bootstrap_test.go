@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,21 +243,11 @@ func TestQualityGatePreservesForeignAndUpdatesOwn(t *testing.T) {
 		t.Errorf("güncelleme raporlanmalı:\n%s", got)
 	}
 
-	// Eski, işaretsiz ctx şablonu: tam eski şablon (işaret satırı yok, eski
-	// yorum bloğu). Alt dizge benzeri kullanıcı betikleri yabancı kalmalı.
-	eski := strings.Replace(normalizeNewlines(want), "# ctx-owned: pre-commit v1\n", "", 1)
-	eski = strings.Replace(eski,
-		"# Aracin KENDISI cagrilir, implementasyonu DEGIL: `bin/ctx` sarmalayicisi\n"+
-			"# derlenmis binary'yi (ctx.exe ya da ctx.bin) calistirir. Boylece bu kanca\n"+
-			"# binary yolundan bagimsiz kalir.\n",
-		"# Aracin KENDISI cagrilir, implementasyonu DEGIL: `bin/ctx` sarmalayicisi once\n"+
-			"# derlenmis binary'yi, yoksa Python'u secer. Boylece bu kanca, Go gecisi\n"+
-			"# bitip Python emekliye ayrildiginda degismek zorunda kalmaz.\n", 1)
-	if strings.Contains(eski, "# ctx-owned: pre-commit v1") || eski == normalizeNewlines(want) {
-		t.Fatal("test kurgusu: eski şablon güncel şablondan farklı olmalı")
-	}
-	if normalizeNewlines(legacyPreCommit) != eski {
-		t.Fatal("legacyPreCommit eski şablonun birebir kopyası olmalı")
+	// Eski, işaretsiz ctx şablonu: içerik eşitliğiyle tanınır. Sabit donmuştur;
+	// değişirse sahadaki eski kancalar yabancı sayılır.
+	eski := legacyPreCommit
+	if sum := fmt.Sprintf("%x", sha256.Sum256([]byte(eski))); sum != "ff449866462939fc3c512d5a05d0bc4e0f8644e82bec338921953c6ff0c942ae" {
+		t.Fatalf("legacyPreCommit değişmemeli: %s", sum)
 	}
 	writeFile(t, hook, eski)
 	report, failed = installQualityGate(mem, true)
@@ -377,6 +369,8 @@ func TestOurHookCommandStrict(t *testing.T) {
 		`"` + wrapper + `" hook index`,
 		wrapper + ` hook index`,
 		`"C:\Users\u\.agent-context\bin\ctx.bat" hook index --repo x`,
+		`"C:\Users\u\.local\share\agent-memory\bin\ctx.exe" hook index`,
+		`/home/u/.local/share/agent-memory/bin/ctx hook index`,
 		`"` + wrapper + `" hook flush --tool claude --reason sessionend`,
 		`"` + wrapper + `" hook index --transcript /tmp/t.jsonl`,
 	}
@@ -390,6 +384,9 @@ func TestOurHookCommandStrict(t *testing.T) {
 		}
 	}
 	bad := []string{
+		`"/home/u/.local/share/agent-memory/bin/ctx.bat" hook index`,
+		`"/home/u/.local/share/fake-agent-memory/bin/ctx" hook index`,
+		`"/home/u/.local/share/agent-memory/ctx" hook index`,
 		`"` + wrapper + `" hook index && mytool`,
 		`"` + wrapper + `" hook index; mytool`,
 		`"/tmp/fake.agent-context/bin/ctx" hook index`,

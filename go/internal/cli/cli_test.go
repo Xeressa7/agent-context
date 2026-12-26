@@ -81,6 +81,7 @@ func fakeHome(t *testing.T, home string) {
 	t.Helper()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", "") // the live install is looked up under home
 }
 
 // norm unifies line endings for comparison: the byte-level CRLF contract lives

@@ -6,6 +6,13 @@ import (
 	"testing"
 )
 
+// fakeHome sets both variables os.UserHomeDir reads ($USERPROFILE on Windows).
+func fakeHome(t *testing.T, home string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+}
+
 // globalArea builds a personal memory and points CTX_GLOBAL at it.
 func globalArea(t *testing.T) string {
 	t.Helper()
@@ -30,7 +37,7 @@ func TestGlobalContextFromEnvAndConfig(t *testing.T) {
 
 	// Config yolu: env boşsa XDG config okunur, ~ açılır, ayarlar taşınır.
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	fakeHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("CTX_GLOBAL", "")
 	write(t, filepath.Join(home, ".memory", MemoryConfigName), "kind: personal\n")
@@ -130,7 +137,7 @@ func TestLayersProjectPlusGlobal(t *testing.T) {
 
 func TestTildeRoundTrip(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	fakeHome(t, home)
 	p := filepath.Join(home, ".memory", "facts")
 	if got := TildePath(p); got != "~/.memory/facts" {
 		t.Errorf("TildePath = %q", got)
