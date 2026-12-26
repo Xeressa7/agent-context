@@ -9,6 +9,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import import_memory as im  # noqa: E402
 
+CTX = Path(tempfile.gettempdir()) / f"ctx-import-test-{os.getpid()}{'.exe' if os.name == 'nt' else ''}"
+
+
+def setUpModule():
+    subprocess.run(["go", "build", "-o", str(CTX), "./go/cmd/ctx"], check=True, cwd=Path(__file__).resolve().parent.parent)
+
+
+def tearDownModule():
+    CTX.unlink(missing_ok=True)
+
+
 ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
 
@@ -37,6 +48,7 @@ class ImportTest(unittest.TestCase):
         (root / "cfg").write_text("[user]\nname = T\nemail = t@example.invalid\n")
         git(self.project, "init", "-q")
         git(self.project, "remote", "add", "origin", "https://user:secret@github.com/Me/App.git")
+        git(self.project, "remote", "add", "upstream", "https://github.com/orig/app")
         s = self.source
         git(s, "init", "-q", "-b", "master")
         write(s / "facts/çalışma \"notu\".md" if os.name != "nt" else s / "facts/çalışma notu.md", "bir\n")
@@ -61,7 +73,7 @@ class ImportTest(unittest.TestCase):
         git(self.shared, "commit", "-q", "-m", "personal")
 
     def run_import(self, *extra):
-        return im.main([str(self.source), "--shared", str(self.shared), *extra])
+        return im.main([str(self.source), "--shared", str(self.shared), "--ctx", str(CTX), *extra])
 
     def snapshot(self):
         return {p.relative_to(self.source).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
@@ -88,6 +100,39 @@ class ImportTest(unittest.TestCase):
         self.assertFalse((self.shared / "projects").exists())
         self.assertEqual(self.run_import("--allow-dirty", "--id", "baska"), 0)
         self.assertFalse((self.shared / "projects/baska/facts/yarim.md").exists())
+
+    def test_raw_digests_are_left_out_of_every_commit(self):
+        s = self.source
+        write(s / ".gitignore", "")
+        write(s / "sessions/.pending/ham.md", "ali@example.com\n")
+        write(s / "sessions/.pending/şey \u00e7.md", "x\n")
+        git(s, "add", "-A")
+        git(s, "commit", "-q", "-m", "only digests")
+        write(s / "sessions/CURRENT.md", "c\n")
+        git(s, "add", "-A")
+        git(s, "commit", "-q", "-m", "with a neighbour")
+        git(s, "rm", "-q", "sessions/.pending/ham.md")
+        git(s, "commit", "-q", "-m", "gone")
+        self.assertEqual(self.run_import(), 0)
+        names = git(self.shared, "log", "--all", "--format=", "--name-only")
+        self.assertNotIn(".pending", names)
+        self.assertIn("projects/app/sessions/CURRENT.md", names)
+        self.assertFalse((self.shared / "projects/app/sessions/.pending").exists())
+        self.assertEqual(git(self.shared, "rev-list", "--count", "refs/ctx/approved/app"), "9")
+
+    def test_findings_need_acceptance_one_by_one(self):
+        write(self.source / "facts/a.md", "api_key: abcdefghijklmnop12345\n")
+        git(self.source, "add", "-A")
+        git(self.source, "commit", "-q", "-m", "oops")
+        write(self.source / "facts/a.md", "veli@example.com\n")
+        git(self.source, "commit", "-qam", "gone, but not from history")
+        self.assertEqual(self.run_import(), 1)
+        self.assertFalse((self.shared / "projects").exists())
+        refs = [f["ref"] for f in im.scan(str(CTX), self.source)]
+        self.assertEqual(len(refs), 2)
+        self.assertNotIn("abcdefgh", " ".join(refs))
+        self.assertEqual(self.run_import("--accept", refs[0]), 1)
+        self.assertEqual(self.run_import("--accept", refs[0], "--accept", refs[1]), 0)
 
     def test_changed_history_is_noticed(self):
         self.assertEqual(self.run_import(), 0)

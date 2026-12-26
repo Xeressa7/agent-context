@@ -613,10 +613,11 @@ genel katman olarak çözülür ve `ctx doctor` silinebilir diye uyarır.
 `~/.memory` tek özel depodur: kökü kişisel katman, `projects/<id>/` her biri tam bir
 proje hafızasıdır. Kişisel katman `projects/`'i not saymaz.
 
-**Kimlik uzak depodur**, klasör adı ya da yol değil. `projects/<id>/project.yaml`
-`name` ve normalize `remotes` (host/sahip/depo; kimlik bilgisi ve makine yolu asla)
-taşır. Projesi bilinen bir depoya iç içe duran, aynı sahibin deposu kullanıldıkça listeye
-eklenir; başkasının deposu eklenmez. Makineye özgü yollar
+**Kimlik `origin` uzak adresidir**; klasör adı, yol, proje adı ya da başka bir uzak adres
+değildir. `projects/<id>/project.yaml` `name` ve normalize `remotes` (host/sahip/depo;
+kimlik bilgisi ve makine yolu asla) taşır. Bilinen projenin içinde duran, kendi projesi
+olmayan depo konumundan üst projeye çözülür ve hiçbir yere yazılmaz. Başka depolar yalnız
+elle bağlanır: `ctx project add-remote <adres>`. Makineye özgü yollar
 `${XDG_DATA_HOME:-~/.local/share}/agent-memory/state/` altındadır.
 
 **Çözümleme:** en yakın `context.yaml`; hafıza klasörü bu makinede yoksa ve proje
@@ -629,13 +630,19 @@ klasörler kişisel katmandadır.
 **`ctx sync`:** commit → fetch → birleştir → gönder. Çalışma ağacında aynı anda ajanlar
 yazdığı için git'in checkout'u kullanılmaz: birleştirme nesne deposunda hesaplanır, her
 dosya yalnız beklenen içeriği taşıyorsa atomik takasla değişir. Araya giren düzenleme
-yerinde kalır ve sonraki turda üç yönlü birleşir. Zorla gönderme, `reset --hard`, `clean`
-yoktur.
+yerinde kalır ve sonraki turda üç yönlü birleşir. Yarıda ölen birleştirme sonraki koşuda
+kaldığı yerden biter. Zorla gönderme, `reset --hard`, `clean` yoktur.
 
 - **Çakışma:** `capture-log.jsonl` ve `profil/Son-Oturum.md` iki tarafı da alır. Diğer
   dosyalarda yeni olan yerinde kalır, öteki sürüm tam olarak
   `.conflicts/<yol>.<özet>.md` olur (aranmaz, haritaya girmez); sonraki oturum tek
-  satırla uzlaştırmaya çağrılır. Silme değişikliğe yenilir.
+  satırla uzlaştırmaya çağrılır. Silme değişikliğe yenilir. Eski kopyadan yazıldığı anlaşılan
+  dosya olduğu gibi kalır, görmediği sürüm kopya olarak yanına konur.
+- **Toplu silme:** bir koşu projeyi bütünüyle ya da en az 10 notu ve notların %30'undan
+  fazlasını silecekse silmeler tutulur; onay `ctx sync --allow-deletions`.
+- **Duran eşitleme:** giriş reddi, başka dal, yarım git işlemi ve yeniden yazılmış uzak
+  geçmiş (temizlenen içerik geri gönderilmesin diye) hemen, bir günü aşan kesinti bekleyen
+  bir şey varsa oturum başında tek satırla söylenir.
 - **Tarama:** bulgu taşıyan dosya bu makinede commit'siz kalır, gerisi gider. Elle atılmış
   commit, merge ya da yeniden adlandırma da gönderimden önce taranır.
 - **Tetikler:** oturum başı (en çok 5 sn beklenir), not yazımı, oturum sonu ve
@@ -644,7 +651,7 @@ yoktur.
   söylenir.
 - Bekleyen ve tutulan dosyalar, uzlaşmamış kopyalar ve bağ durumu `ctx doctor`'dadır.
 
-Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır.
+Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır; ham dökümler dışarıda kalır, geçmişteki her gizli/kişisel değer tek tek onay ister.
 
 ## Davranış sözleşmesi
 
