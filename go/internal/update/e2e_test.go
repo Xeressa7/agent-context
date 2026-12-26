@@ -32,13 +32,14 @@ func TestEndToEndUpdateWhileRunning(t *testing.T) {
 		t.Skip("builds the binary twice")
 	}
 	dir, home := t.TempDir(), t.TempDir()
+	// Built before HOME changes: Go would put its read-only module cache there.
+	five, six := buildCtx(t, dir, testBuild(5)), buildCtx(t, dir, testBuild(6))
 	env := append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "XDG_DATA_HOME=", "XDG_CONFIG_HOME=",
 		"CTX_GLOBAL=off", "CTX_NO_UPDATE=1")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_DATA_HOME", "")
 
-	five, six := buildCtx(t, dir, testBuild(5)), buildCtx(t, dir, testBuild(6))
 	install := func(exe string) {
 		t.Helper()
 		cmd := exec.Command(exe, "install")
