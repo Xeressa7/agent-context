@@ -94,10 +94,10 @@ func ScanHistory(env Env, opts ScanOptions) int {
 				hits := gateFindings(data)
 				for path := range paths[oid] {
 					for _, h := range hits {
-						ref := h.rule + "@" + path + "#" + digest(h.value)
+						ref := h.Rule + "@" + path + "#" + digest(h.Value)
 						f := parts[w][ref]
 						if f == nil {
-							f = &historyFinding{Ref: ref, Kind: h.rule, Path: path}
+							f = &historyFinding{Ref: ref, Kind: h.Rule, Path: path}
 							parts[w][ref] = f
 						}
 						f.Revisions++
@@ -146,12 +146,10 @@ func gateFindings(data []byte) []secretHit {
 	out := findSecrets(text)
 	ids := piiPattern{re: nationalID, digitEdges: true, verify: core.TCKNValid}
 	for _, id := range ids.find(text) {
-		out = append(out, secretHit{nationalIDRule, id})
+		out = append(out, secretHit{Rule: "kimlik numarasi", Value: id})
 	}
 	return out
 }
-
-const nationalIDRule = "kimlik numarasi"
 
 func digest(value string) string {
 	sum := sha256.Sum256([]byte(value))

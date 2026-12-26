@@ -39,7 +39,7 @@ func TestFindSecrets(t *testing.T) {
 		"api_key: OPENAI_API_KEY_2", "| parola | en az 8 karakter |", "| key | value |", "cache key: user:42:profile", `sifre=gonder="x"`, `token=access_token="x"`,
 	} {
 		if hits := findSecrets(text); len(hits) != 0 {
-			t.Errorf("false alarm (%s): %s", hits[0].rule, text)
+			t.Errorf("false alarm (%s): %s", hits[0].Rule, text)
 		}
 	}
 }

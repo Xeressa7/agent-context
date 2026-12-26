@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,8 +8,8 @@ import (
 	"time"
 
 	"github.com/Xeressa7/agent-context/go/internal/brain"
+	"github.com/Xeressa7/agent-context/go/internal/memsync"
 	"github.com/Xeressa7/agent-context/go/internal/store"
-	"github.com/Xeressa7/agent-context/go/internal/syncer"
 )
 
 // sharedArea: a home with the shared memory as a git repository that has a
@@ -106,7 +105,7 @@ func TestMissingMemoryIsLinked(t *testing.T) {
 
 func TestPersonalLayerIgnoresProjects(t *testing.T) {
 	_, mem, _ := sharedArea(t)
-	writeFile(t, filepath.Join(mem, ".conflicts", "facts", "x.0123456789.md"), "kopya\n")
+	writeFile(t, filepath.Join(mem, "facts", "tarayici.md.conflict-01234567"), "kopya\n")
 	notes, err := store.WalkNotes(mem)
 	if err != nil || len(notes) != 1 || notes[0].Rel != "facts/tarayici.md" {
 		t.Errorf("%v %v", notes, err)
@@ -190,18 +189,10 @@ func TestFirstNoteCreatesTheProject(t *testing.T) {
 	gitOK(t, fresh, "init", "-q")
 	gitOK(t, fresh, "remote", "add", "origin", "https://github.com/me/yeni.git")
 
-	var delays []time.Duration
-	launch := launchSync
-	launchSync = func(delay, wait time.Duration) bool { delays = append(delays, delay+wait); return true }
-	t.Cleanup(func() { launchSync = launch })
-
 	env, out, _ := testEnv()
 	HookIndex(env, fresh)
 	if got := hookContext(t, out.String()); !strings.Contains(got, "~/.memory/projects/yeni/facts/") {
 		t.Fatalf("hint missing:\n%s", got)
-	}
-	if len(delays) != 1 || delays[0] != sessionStartWait {
-		t.Errorf("session start sync: %v", delays)
 	}
 	folder := filepath.Join(mem, "projects", "yeni")
 	if _, err := os.Stat(folder); err == nil {
@@ -212,9 +203,6 @@ func TestFirstNoteCreatesTheProject(t *testing.T) {
 	env, _, _ = testEnv()
 	env.In = strings.NewReader(`{"cwd":"` + filepath.ToSlash(fresh) + `","tool_name":"Write","tool_input":{"file_path":"` + filepath.ToSlash(file) + `"}}`)
 	HookRecall(env, "")
-	if len(delays) != 2 {
-		t.Errorf("writing a note must request a sync: %v", delays)
-	}
 	if got := readFile(t, filepath.Join(folder, "project.yaml")); !strings.Contains(got, "github.com/me/yeni") {
 		t.Errorf("project.yaml: %s", got)
 	}
@@ -248,121 +236,6 @@ func TestInitLinksIntoSharedMemory(t *testing.T) {
 	}
 }
 
-func TestArrivalsAreShownOnce(t *testing.T) {
-	home, mem, proj := sharedArea(t)
-	env, _, _ := testEnv()
-	env.In = strings.NewReader(`{"session_id":"s1","source":"startup"}`)
-	HookIndex(env, proj)
-
-	other := filepath.Join(home, "other")
-	gitOK(t, home, "clone", "-q", filepath.Join(home, "remote.git"), other)
-	writeFile(t, filepath.Join(other, "projects", "app", "facts", "yeni.md"), "---\ntitle: Yeni bilgi\nupdated: 2026-08-13\n---\nx\n")
-	writeFile(t, filepath.Join(other, "projects", "baska", "facts", "z.md"), "---\ntitle: Ilgisiz\n---\nx\n")
-	writeFile(t, filepath.Join(other, "facts", "gizli.md"), "---\ntitle: Gizli sey\nvisibility: private\n---\nx\n")
-	gitOK(t, other, "add", "-A")
-	gitOK(t, other, "commit", "-q", "-m", "sync: laptop 2026-08-13 10:00")
-	gitOK(t, other, "push", "-q")
-	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
-		t.Fatal(err)
-	}
-	prompt := func() string {
-		env, out, _ := testEnv()
-		env.In = strings.NewReader(`{"session_id":"s1","prompt":"devam et"}`)
-		HookPrompt(env, proj)
-		return hookContext(t, out.String())
-	}
-	if got := prompt(); got != "laptop guncelledi: Yeni bilgi (`~/.memory/projects/app/facts/yeni.md`)" {
-		t.Errorf("arrival line = %q", got)
-	}
-	if got := prompt(); got != "" {
-		t.Errorf("shown twice: %q", got)
-	}
-}
-
-func TestAttentionLines(t *testing.T) {
-	_, mem, proj := sharedArea(t)
-	writeFile(t, filepath.Join(mem, "projects", "app", ".conflicts", "facts", "rapor.0123456789.md"), "diger\n")
-	writeFile(t, filepath.Join(mem, "projects", "app", "facts", "anahtar.md"), "---\ntitle: A\n---\napi_key: abcdefghijklmnopqrstu\n")
-	if status, err := syncer.Run(syncerOptions(mem)); err != nil || len(status.Held) != 1 {
-		t.Fatalf("%+v %v", status, err)
-	}
-	ctx, _ := store.LoadContext(proj)
-	got := memoryAttention(ctx)
-	if lines := strings.Split(got, "\n"); len(lines) != 2 || !strings.Contains(lines[0], ".conflicts/facts/rapor.0123456789.md") ||
-		!strings.Contains(lines[1], "facts/anahtar.md") || strings.Contains(got, "abcdefghij") || strings.Contains(got, "ctx") {
-		t.Errorf("lines:\n%s", got)
-	}
-	if g, _ := store.GlobalContext(); memoryAttention(g) != "" {
-		t.Error("the project's lines reached the personal layer")
-	}
-}
-
-// What an agent is told depends on why a file is held. It is never told to
-// delete content or to keep quiet about it.
-func TestHeldLinePerKind(t *testing.T) {
-	_, _, proj := sharedArea(t)
-	ctx, _ := store.LoadContext(proj)
-	line := func(kind, text string) string {
-		return heldLine(ctx, []syncer.Held{{Path: "facts/x.md", Reasons: []syncer.Reason{{Kind: kind, Text: text}}}})
-	}
-	for kind, want := range map[string][]string{
-		syncer.KindSecret:    {"guvenli bir yere tasi", "kullaniciya sade bir cumleyle soyle"},
-		syncer.KindPersonal:  {"Bilgiyi koruyarak", "yeniden ifade et"},
-		syncer.KindTechnical: {"dosya cok buyuk", "dokunmak gerekmez"},
-	} {
-		got := line(kind, "dosya cok buyuk")
-		for _, w := range want {
-			if !strings.Contains(got, w) {
-				t.Errorf("%s: %q lacks %q", kind, got, w)
-			}
-		}
-		for _, bad := range []string{"cikar", "sil;", "silin", "bildirme"} {
-			if strings.Contains(got, bad) {
-				t.Errorf("%s: %q says %q", kind, got, bad)
-			}
-		}
-	}
-}
-
-func TestSyncProblemIsOneLine(t *testing.T) {
-	_, mem, proj := sharedArea(t)
-	ctx, _ := store.LoadContext(proj)
-	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
-		t.Fatal(err)
-	}
-	if got := memoryAttention(ctx); got != "" {
-		t.Errorf("healthy: %q", got)
-	}
-	gitOK(t, mem, "checkout", "-q", "-b", "deneme")
-	_, _ = syncer.Run(syncerOptions(mem))
-	if got := memoryAttention(ctx); strings.Count(got, "\n") != 0 || !strings.Contains(got, "baska bir dalda") {
-		t.Errorf("line: %q", got)
-	}
-}
-
-func TestSessionStartStopsWaitingForSlowRemote(t *testing.T) {
-	_, mem, _ := sharedArea(t)
-	var waits []time.Duration
-	answer := false
-	launch := launchSync
-	launchSync = func(_, wait time.Duration) bool { waits = append(waits, wait); return answer }
-	t.Cleanup(func() { launchSync = launch })
-	syncNow(sessionStartWait)
-	syncNow(sessionStartWait)
-	marker := filepath.Join(mem, ".git", "ctx-sync-slow")
-	old := time.Now().Add(-2 * slowPause)
-	os.Chtimes(marker, old, old)
-	answer = true
-	syncNow(sessionStartWait)
-	syncNow(sessionStartWait)
-	want := []time.Duration{sessionStartWait, 0, sessionStartWait, sessionStartWait}
-	for i := range want {
-		if waits[i] != want[i] {
-			t.Fatalf("waits = %v", waits)
-		}
-	}
-}
-
 func TestScanHistorySeesEveryRevision(t *testing.T) {
 	sharedArea(t)
 	repo := t.TempDir()
@@ -385,43 +258,13 @@ func TestScanHistorySeesEveryRevision(t *testing.T) {
 	}
 }
 
-func TestTickChecksForUpdates(t *testing.T) {
-	calls := 0
-	old := maybeUpdate
-	maybeUpdate = func(context.Context) { calls++ }
-	t.Cleanup(func() { maybeUpdate = old })
-	if Tick(); calls != 1 {
-		t.Errorf("calls = %d", calls)
-	}
-}
-
-func TestStagedGateJudgesOnlyTheCommit(t *testing.T) {
-	_, mem, _ := sharedArea(t)
-	writeFile(t, filepath.Join(mem, "projects", "bozuk", "facts", "yarim.md"), "baslik yok\n")
-	writeFile(t, filepath.Join(mem, "projects", "bozuk", "tasks", "OPEN.md"), "# x\n")
-	writeFile(t, filepath.Join(mem, "projects", "app", "facts", "iyi.md"), validNote("Iyi", ""))
-	gitOK(t, mem, "add", "projects/app")
-	chdir(t, mem)
-	t.Setenv("GIT_INDEX_FILE", ".git/index")
-	env, out, _ := testEnv()
-	if code := Validate(env, ValidateOptions{Memory: mem, Full: true}); code != 0 {
-		t.Errorf("another project's unfinished note blocked the commit:\n%s", out.String())
-	}
-	t.Setenv("GIT_INDEX_FILE", ".git/index")
-	gitOK(t, mem, "add", "-A")
-	env, out, _ = testEnv()
-	if code := Validate(env, ValidateOptions{Memory: mem, Full: true}); code != 1 || !strings.Contains(out.String(), "projects/bozuk/facts/yarim.md") {
-		t.Errorf("a staged broken note passed (%d):\n%s", code, out.String())
-	}
-}
-
 // The repository is private: only credentials and real ID numbers stop a file.
 func TestGateIgnoresOrdinaryPersonalData(t *testing.T) {
 	for text, held := range map[string]bool{
 		"ali@example.com, 0532 123 45 67, TR330006100519786457841326, 4111 1111 1111 1111": false,
 		"kimlik 10000000146": true, "siparis 12345678901": false, "token: abcdefghijklmnop12345": true,
 	} {
-		if got := len(scanFile("facts/a.md", []byte(text))) > 0; got != held {
+		if got := len(gateFindings([]byte(text))) > 0; got != held {
 			t.Errorf("%q held=%v", text, got)
 		}
 	}
@@ -447,78 +290,6 @@ func TestLinksOutOfTheMemory(t *testing.T) {
 	}
 	if got := broken(filepath.Join(mem, "projects", "app")); got != 0 {
 		t.Errorf("inside the shared repository: %d", got)
-	}
-}
-
-// Two sessions on one computer: the second writes CURRENT.md back without the
-// entry the first one had already saved.
-func TestSyncKeepsOverwrittenSessionEntry(t *testing.T) {
-	_, mem, _ := sharedArea(t)
-	current := filepath.Join(mem, "projects", "app", "sessions", "CURRENT.md")
-	writeFile(t, current, "## Tur 3\n\nyeni\n\n## Tur 1\n\nilk turun govdesi\n")
-	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
-		t.Fatal(err)
-	}
-	copies := syncer.Conflicts(filepath.Join(mem, "projects", "app"))
-	if len(copies) != 1 || copies[0].Original != "sessions/CURRENT.md" ||
-		!strings.Contains(readFile(t, filepath.Join(mem, "projects", "app", copies[0].Copy)), "ikinci turun govdesi") {
-		t.Errorf("copies = %+v", copies)
-	}
-	writeFile(t, current, "## Tur 4\n\ndort\n\n## Tur 3\n\nyeni\n") // ordinary pruning
-	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
-		t.Fatal(err)
-	}
-	if n := len(syncer.Conflicts(filepath.Join(mem, "projects", "app"))); n != 1 {
-		t.Errorf("pruning made a copy: %d", n)
-	}
-}
-
-// The whole path a real accident takes: the folder is wiped through the link,
-// then the running session writes a note.
-func TestWipeThroughLinkThenNote(t *testing.T) {
-	_, mem, proj := sharedArea(t)
-	addManifest(t, proj)
-	ctx, _ := store.LoadContext(proj)
-	if _, err := syncer.Run(syncerOptions(mem)); err != nil {
-		t.Fatal(err)
-	}
-	app := filepath.Join(mem, "projects", "app")
-	current := readFile(t, filepath.Join(app, "sessions", "CURRENT.md"))
-	os.RemoveAll(app)
-	os.Remove(ctx.MemoryPath) // the link itself
-	file := filepath.Join(app, "facts", "yeni.md")
-	writeFile(t, file, validNote("Yeni", ""))
-	RepairShared() // main does this before every command
-	env, _, _ := testEnv()
-	env.In = strings.NewReader(`{"cwd":"` + filepath.ToSlash(proj) + `","tool_name":"Write","tool_input":{"file_path":"` + filepath.ToSlash(file) + `"}}`)
-	HookRecall(env, "")
-	if readFile(t, filepath.Join(app, "sessions", "CURRENT.md")) != current {
-		t.Error("a template replaced the real state file")
-	}
-	ctx, _ = store.LoadContext(proj)
-	if notes, _ := store.WalkNotes(ctx.MemoryPath); len(notes) != 2 {
-		t.Errorf("notes: %v", notes)
-	}
-	if got := memoryAttention(ctx); !strings.Contains(got, "geri yuklendi") {
-		t.Errorf("nobody is told: %q", got)
-	}
-	if got := memoryAttention(ctx); got != "" {
-		t.Errorf("told twice: %q", got)
-	}
-}
-
-func TestSessionStartNamesOldFolderAndDeadSync(t *testing.T) {
-	_, mem, proj := sharedArea(t)
-	addManifest(t, proj)
-	writeFile(t, filepath.Join(proj, ".memory", "facts", "x.md"), "x\n")
-	ctx, _ := store.LoadContext(proj)
-	if got := memoryAttention(ctx); strings.Count(got, "\n") != 0 || !strings.Contains(got, "iki yerde") {
-		t.Errorf("old folder: %q", got)
-	}
-	old := time.Now().Add(-30 * time.Hour)
-	os.Chtimes(filepath.Join(mem, ".git", "config"), old, old)
-	if got := memoryAttention(ctx); !strings.Contains(got, "hic calismadi") {
-		t.Errorf("dead sync: %q", got)
 	}
 }
 
@@ -559,15 +330,166 @@ func TestAdoptOldFolder(t *testing.T) {
 	gitOK(t, old, "commit", "-qm", "1")
 	dry := opts
 	dry.Apply = false
-	if code, out := run(dry); code != 0 || brain.LinkState(brain.Project{Dir: filepath.Join(mem, "projects", "app")}, old) != "directory" {
+	if code, out := run(dry); code != 0 || brain.LinkState(filepath.Join(mem, "projects", "app"), old) != "directory" {
 		t.Fatalf("dry run: %d %s", code, out)
 	}
 	if code, out := run(opts); code != 0 || !brain.SameDir(old, filepath.Join(mem, "projects", "app")) {
 		t.Fatalf("apply: %d %s", code, out)
 	}
-	undo := opts
-	undo.Undo = true
-	if code, out := run(undo); code != 0 || brain.SameDir(old, filepath.Join(mem, "projects", "app")) || !strings.Contains(readFile(t, filepath.Join(old, "facts", "rapor.md")), "Rapor") {
-		t.Fatalf("undo: %d %s", code, out)
+}
+
+// otherComputer clones the remote, applies change and pushes it as host would.
+func otherComputer(t *testing.T, home, host string, change func(dir string)) {
+	t.Helper()
+	dir := filepath.Join(home, host)
+	gitOK(t, home, "clone", "-q", filepath.Join(home, "remote.git"), dir)
+	change(dir)
+	gitOK(t, dir, "add", "-A")
+	gitOK(t, dir, "commit", "-q", "-m", "sync: "+host+" 2026-08-13 10:00")
+	gitOK(t, dir, "push", "-q")
+}
+
+func openSession(t *testing.T, repo, source string) string {
+	t.Helper()
+	env, out, _ := testEnv()
+	env.In = strings.NewReader(`{"session_id":"s1","source":"` + source + `"}`)
+	HookIndex(env, repo)
+	return hookContext(t, out.String())
+}
+
+func TestSessionStartShowsOtherComputers(t *testing.T) {
+	home, mem, proj := sharedArea(t)
+	otherComputer(t, home, "laptop", func(dir string) {
+		writeFile(t, filepath.Join(dir, "projects", "app", "facts", "yeni.md"), validNote("Yeni bilgi", ""))
+	})
+	writeFile(t, filepath.Join(mem, "facts", "yerel.md"), "yerel\n")
+	got := openSession(t, proj, "startup")
+	if !strings.Contains(got, "yeni.md") {
+		t.Errorf("the other computer's note is not on the map:\n%s", got)
+	}
+	if !strings.Contains(got, "laptop "+time.Now().Format("2006-01-02")) || !strings.Contains(got, "(app)") {
+		t.Errorf("no freshness line:\n%s", got)
+	}
+	gitOK(t, mem, "remote", "set-url", "origin", filepath.Join(home, "yok"))
+	if got = openSession(t, proj, "startup"); !strings.Contains(got, "yeni.md") || !strings.Contains(got, "ulasilamadi") {
+		t.Errorf("offline:\n%s", got)
+	}
+}
+
+// One line per subject, for the memory it concerns, without the value itself.
+func TestSyncLines(t *testing.T) {
+	home, mem, proj := sharedArea(t)
+	addManifest(t, proj)
+	app := filepath.Join(mem, "projects", "app")
+	openSession(t, proj, "startup") // makes the link
+	expect := func(repo string, want ...string) {
+		t.Helper()
+		r := hookMemory()
+		state, err := r.Pull()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := syncLines(r, state, store.Layers(repo)[0])
+		if n := len(strings.Split(lines, "\n")); lines != "" && n != len(want) || lines == "" && len(want) > 0 {
+			t.Errorf("%d lines, want %d:\n%s", n, len(want), lines)
+		}
+		for _, w := range append(want, "") {
+			if !strings.Contains(lines, w) || strings.Contains(lines, "ctx") || strings.Contains(lines, "abcdefghij") {
+				t.Errorf("want %q:\n%s", w, lines)
+			}
+		}
+	}
+	expect(proj)
+	writeFile(t, filepath.Join(app, "facts", "rapor.md.conflict-01234567"), "diger\n")
+	writeFile(t, filepath.Join(app, "facts", "anahtar.md"), "---\ntitle: A\n---\napi_key: abcdefghijklmnopqrstu\n")
+	expect(proj, "`.memory/facts/rapor.md.conflict-01234567`", "`.memory/facts/anahtar.md` yalniz bu bilgisayarda")
+	expect(home)
+	os.RemoveAll(filepath.Join(app, "facts"))
+	os.RemoveAll(filepath.Join(app, "tasks"))
+	os.RemoveAll(filepath.Join(app, "sessions"))
+	os.Remove(filepath.Join(app, "README.md"))
+	expect(proj, "geri yuklendi", "conflict-01234567")
+	os.Remove(filepath.Join(app, "facts", "rapor.md.conflict-01234567"))
+	expect(proj)
+	gitOK(t, mem, "checkout", "-q", "-b", "deneme")
+	expect(proj, "baska bir dalda")
+	gitOK(t, mem, "checkout", "-q", "master")
+
+	state := memsync.State{Waiting: time.Now().Add(-25 * time.Hour)}
+	if got := syncLines(hookMemory(), state, store.Layers(home)[0]); !strings.Contains(got, "bir gunden uzun") {
+		t.Errorf("waiting: %q", got)
+	}
+	os.Remove(filepath.Join(proj, ".memory"))
+	writeFile(t, filepath.Join(proj, ".memory", "facts", "x.md"), "x\n")
+	expect(proj, "iki yerde")
+}
+
+func TestWhenNotesAreSent(t *testing.T) {
+	home, mem, _ := sharedArea(t)
+	sends := 0
+	old := launchSend
+	launchSend = func() { sends++ }
+	t.Cleanup(func() { launchSend = old })
+	expect := func(what string, want int) {
+		t.Helper()
+		if sends != want {
+			t.Errorf("%s: %d sends, want %d", what, sends, want)
+		}
+		sends = 0
+	}
+	HookSync()
+	expect("first turn", 1)
+	writeFile(t, filepath.Join(mem, "facts", "x.md"), "x\n")
+	env, out, _ := testEnv()
+	if code := Sync(env, true); code != 0 || out.String() != "" {
+		t.Errorf("quiet run: %d %q", code, out.String())
+	}
+	if gitOK(t, mem, "status", "--porcelain") != "" || gitOK(t, mem, "rev-parse", "HEAD") != gitOK(t, filepath.Join(home, "remote.git"), "rev-parse", "master") {
+		t.Error("not sent")
+	}
+	HookSync()
+	expect("just sent", 0)
+	HookFlush(env, FlushOptions{Reason: "sessionend"})
+	expect("session end", 1)
+	HookFlush(env, FlushOptions{Reason: "precompact"})
+	expect("compaction", 0)
+	t.Setenv("CTX_SYNC", "off")
+	HookSync()
+	expect("switched off", 0)
+}
+
+// The whole path a real accident takes: the folder is wiped through the link,
+// then the running session writes a note.
+func TestWipeThroughLinkThenNote(t *testing.T) {
+	_, mem, proj := sharedArea(t)
+	app := filepath.Join(mem, "projects", "app")
+	current := readFile(t, filepath.Join(app, "sessions", "CURRENT.md"))
+	openSession(t, proj, "startup")
+	os.RemoveAll(app)
+	file := filepath.Join(app, "facts", "yeni.md")
+	writeFile(t, file, validNote("Yeni", ""))
+	env, _, _ := testEnv()
+	env.In = strings.NewReader(`{"cwd":"` + filepath.ToSlash(proj) + `","tool_name":"Write","tool_input":{"file_path":"` + filepath.ToSlash(file) + `"}}`)
+	HookRecall(env, "")
+	if readFile(t, filepath.Join(app, "sessions", "CURRENT.md")) != current {
+		t.Error("a template replaced the real state file")
+	}
+	ctx, _ := store.LoadContext(proj)
+	if notes, _ := store.WalkNotes(ctx.MemoryPath); ctx.ProjectID() != "app" || len(notes) != 2 {
+		t.Errorf("%s notes: %v", ctx.ProjectID(), notes)
+	}
+}
+
+func TestProjectRemove(t *testing.T) {
+	_, mem, _ := sharedArea(t)
+	env, out, _ := testEnv()
+	if code := ProjectRemove(env, "app"); code != 0 {
+		t.Fatalf("%d %s", code, out.String())
+	}
+	if len(brain.Projects(mem)) != 0 || gitOK(t, mem, "rev-list", "--count", "origin/master..HEAD") != "0" {
+		t.Error("not removed or not sent")
+	}
+	if code := ProjectRemove(env, "../facts"); code != 2 {
+		t.Errorf("unknown project: %d", code)
 	}
 }

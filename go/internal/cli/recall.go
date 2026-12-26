@@ -231,7 +231,7 @@ func HookRecall(env Env, repo string) int {
 		repo = payload.Cwd
 	}
 	if payload.ToolName != "" && payload.ToolName != "Read" {
-		noteWritten(repo, file)
+		adoptFirstNote(repo, file)
 	}
 	layers := store.Layers(repo)
 	if len(layers) == 0 {

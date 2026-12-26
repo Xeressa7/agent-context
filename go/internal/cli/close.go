@@ -322,7 +322,6 @@ func Close(env Env, opts CloseOptions) int {
 		env.errorf("HATA: capture log yazilamadi: %s\n", err)
 		return 2
 	}
-	defer requestSync(0)
 
 	if record.Decision == "captured" {
 		env.printf("✓ capture karari kaydedildi: %d not (%s)\n",

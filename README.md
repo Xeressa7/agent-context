@@ -131,8 +131,9 @@ alias olarak çalışmaya devam eder; yardım metninde görünmez.
 | `ctx stale [--all \| --since TARIH] [--weak] [--no-lost]` | Andığı kod nottan sonra değişen (katman 1) ve andığı ad/dosya kodda kalmayan (katman 2, `KAYIP SEMBOL`) notları raporlar; `ctx close` da basar (salt okunur) |
 | `ctx hook recall` | PostToolUse kancası: ajanın okuduğu/değiştirdiği dosyayı anan notları bağlama ekler |
 | `ctx hook prompt` | UserPromptSubmit kancası: yalnız devam sorusunda ("nerede kalmıştık") `ctx recap` cevabını getirir, oturum başına bir kez; başka mesajda sessiz |
-| `ctx sync` | Ortak hafızayı diğer bilgisayarlarla eşitler; normalde kancalar ve `ctx schedule install` ile kendiliğinden koşar (SPEC "Ortak hafıza") |
-| `ctx project` | Bu git projesine ortak hafızada klasör açar; ilk not yazılınca kendiliğinden de açılır |
+| `ctx hook sync` | Stop kancası: tur bitince, son gönderimden 10 dakika geçtiyse ortak hafızayı arka planda gönderir; beklemez, bir şey yazmaz |
+| `ctx sync` | Ortak hafızayı diğer bilgisayarlarla eşitler; normalde kancalar kendiliğinden koşturur (SPEC "Ortak hafıza") |
+| `ctx project` | `add-remote` başka depoyu projeye bağlar, `remove` projenin notlarını her bilgisayardan siler, `adopt` eski `.memory` klasörünün yerine bağ koyar |
 | `ctx recap` | Devam sorusu cevabı: proje içinde önce projenin `CURRENT.md`'si, sonra kişisel kimlik paketi |
 | `ctx rule "kural — gerekçe"` | Kişisel kurala ekler; `~/.claude/CLAUDE.md` importuyla her oturumda ve alt ajanda geçerli |
 | `ctx preferences [--profile normal\\|ekonomik\\|manuel] [--index-budget N]` | Oturum bağlam tercihi: harita bütçesi + otomatik harita |

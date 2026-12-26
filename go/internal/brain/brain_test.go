@@ -226,42 +226,6 @@ func TestWorktreeAndSubmodule(t *testing.T) {
 	}
 }
 
-// The folder was renamed by a merge; the link follows it.
-func TestLinkFollowsRenamedFolder(t *testing.T) {
-	m := newMachine(t)
-	root := m.repo("app", "https://github.com/me/app")
-	m.known("app", "github.com/me/app")
-	p, _ := Find(m.brain, root, "")
-	link := filepath.Join(root, ".memory")
-	if err := Link(p, link); err != nil {
-		t.Fatal(err)
-	}
-	for _, leftover := range []bool{false, true} {
-		if err := os.Rename(p.Dir, filepath.Join(m.brain, ProjectsDir, "me-app")); err != nil {
-			t.Fatal(err)
-		}
-		if leftover { // somebody else's project now has the old name
-			m.known("app", "github.com/work/app")
-		}
-		RepointAll(m.brain, ".memory")
-		if !SameDir(link, filepath.Join(m.brain, ProjectsDir, "me-app")) {
-			t.Errorf("leftover=%v: link leads to %s", leftover, Physical(link))
-		}
-		os.RemoveAll(filepath.Join(m.brain, ProjectsDir, "app"))
-		os.Rename(filepath.Join(m.brain, ProjectsDir, "me-app"), p.Dir)
-		RepointAll(m.brain, ".memory")
-	}
-	elsewhere := filepath.Join(m.repo("app2", "https://github.com/me/app"), ".memory")
-	target := filepath.Join(m.home, "baska")
-	os.MkdirAll(target, 0o755)
-	makeLink(target, elsewhere)
-	m.find(filepath.Dir(elsewhere))
-	RepointAll(m.brain, ".memory")
-	if !SameDir(elsewhere, target) {
-		t.Error("a foreign link was changed")
-	}
-}
-
 func TestCollisionsAndRepositoriesWithoutRemote(t *testing.T) {
 	m := newMachine(t)
 	one, _, _ := Ensure(m.brain, m.repo("a/tool", "https://github.com/me/tool"), "")
@@ -313,7 +277,7 @@ func TestLinkIsNeverForced(t *testing.T) {
 	m.known("app", "github.com/me/app")
 	p, _ := Find(m.brain, root, "")
 	link := filepath.Join(root, ".memory")
-	if err := Link(p, link); err != nil || !SameDir(link, p.Dir) || LinkState(p, link) != "link" {
+	if err := Link(p, link); err != nil || !SameDir(link, p.Dir) || LinkState(p.Dir, link) != "link" {
 		t.Fatalf("link: %v", err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(root, ".git", "info", "exclude"))
@@ -333,7 +297,7 @@ func TestLinkIsNeverForced(t *testing.T) {
 	}
 	dir := filepath.Join(m.repo("app2", ""), ".memory")
 	os.MkdirAll(dir, 0o755)
-	if Link(p, dir) == nil || LinkState(p, dir) != "directory" {
+	if Link(p, dir) == nil || LinkState(p.Dir, dir) != "directory" {
 		t.Error("real folder replaced")
 	}
 }

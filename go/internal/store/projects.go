@@ -81,8 +81,7 @@ func (c Context) ConsumerBase() string {
 
 // ManifestMemory is the memory folder a manifest means on this machine. In the
 // shared memory the project's origin decides: a missing folder is linked
-// inside the project (or used directly when that is not possible), and a link
-// left behind by a renamed project folder is corrected.
+// inside the project, or used directly when that is not possible.
 func ManifestMemory(manifestPath string, data Manifest) string {
 	memory := MemoryPathFor(manifestPath, data.Str("memory_path"))
 	mem := GlobalMemory()
@@ -100,10 +99,7 @@ func ManifestMemory(manifestPath string, data Manifest) string {
 		return memory // the project's old folder, until somebody adopts it
 	}
 	if err == nil {
-		if brain.Repoint(mem, p, memory) {
-			return memory
-		}
-		if _, err := os.Lstat(memory); err == nil && !InShared(memory) {
+		if brain.SameDir(memory, p.Dir) || !InShared(memory) {
 			return memory // a link elsewhere is not ours to replace
 		}
 		return p.Dir

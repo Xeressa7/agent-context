@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,8 +29,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Setenv("CTX_GLOBAL", "off")
-	launchSync = func(delay, wait time.Duration) bool { return true } // no test starts a process
-	maybeUpdate = func(context.Context) {}
+	launchSend = func() {} // no test starts a process
 	os.Unsetenv("CTX_NO_UPDATE")
 	// A real live install must not be visible; fakeHome clears this.
 	os.Setenv("XDG_DATA_HOME", filepath.Join(os.TempDir(), "ctx-test-no-data-home"))

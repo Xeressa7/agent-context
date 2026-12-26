@@ -260,3 +260,10 @@ func (u *Updater) maybeDetached() {
 		_ = cmd.Process.Release()
 	}
 }
+
+// Detach lets a command outlive this process, without a window.
+func Detach(cmd *exec.Cmd) { detach(cmd) }
+
+// TryLock takes a lock the kernel drops with its owner; a nil unlock means
+// somebody else holds it.
+func TryLock(path string) (unlock func(), err error) { return tryLock(path) }

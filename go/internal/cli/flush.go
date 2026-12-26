@@ -330,6 +330,9 @@ func HookFlush(env Env, opts FlushOptions) int {
 	if os.Getenv(flushRecursionEnv) != "" {
 		return 0
 	}
+	if opts.Reason != "precompact" {
+		defer sendAtEnd()
+	}
 	tool := opts.Tool
 	if tool == "" {
 		tool = "claude"
@@ -426,13 +429,9 @@ func HookFlush(env Env, opts FlushOptions) int {
 	}
 
 	if collector.total < flushMinTurns {
-		if reason == "sessionend" {
-			requestSync(0)
-		}
 		return 0 // too short to be worth capturing — correct, not an error
 	}
 	if reason == "sessionend" {
-		defer requestSync(0)
 		first, last := collector.prompts()
 		if err := recordHandoffPrompts(opts.Repo, session, cwd, first, last, now); err != nil && env.Err != nil {
 			env.errorf("UYARI: Son-Oturum.md yazılamadı: %v\n", err)

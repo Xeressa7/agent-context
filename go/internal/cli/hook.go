@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
+	"github.com/Xeressa7/agent-context/go/internal/memsync"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
@@ -53,20 +54,18 @@ func hookOutputFor(event, context string) (string, error) {
 // the harness-less tools and this one never disagree.
 func HookIndex(env Env, repo string) int {
 	payload := readHookPayload(env)
+	// Before anything else: notes written on another computer must be on the
+	// map below.
+	shared, state := hookMemory(), memsync.State{}
+	if shared != nil {
+		state, _ = shared.Pull()
+	}
 	// On resume the transcript already holds the first injection; a second
 	// ~9K copy is pure cost. (startup, clear and compact do need it: after a
 	// compaction earlier hook output survives only as a summary.)
 	if payload.Source == "resume" {
-		requestSync(0)
 		return 0
 	}
-	// Notes written on another computer must be on the map below.
-	if payload.Source == "compact" {
-		requestSync(0)
-	} else {
-		syncNow(sessionStartWait)
-	}
-	markArrivalsSeen(payload.SessionID, payload.Source == "compact")
 	layers := store.Layers(repo)
 	if len(layers) == 0 {
 		return 0 // no memory in this project and no global layer: silence
@@ -104,8 +103,10 @@ func HookIndex(env Env, repo string) int {
 	if hint := firstNoteHint(repo, primary); hint != "" {
 		tail = append(tail, hint)
 	}
-	if lines := memoryAttention(primary); lines != "" {
-		tail = append(tail, lines)
+	if shared != nil {
+		if lines := syncLines(shared, state, primary); lines != "" {
+			tail = append(tail, lines)
+		}
 	}
 
 	var sections []string
@@ -268,45 +269,32 @@ func readHookPayload(env Env) hookPayload {
 // a pattern list cannot see.
 func HookPrompt(env Env, repo string) int {
 	payload := readHookPayload(env)
-	if repo == "" {
-		repo = payload.Cwd
-	}
-	news := arrivalLines(repo, payload.SessionID)
-	recap := continuityText(repo, payload)
-	if news == "" && recap == "" {
-		return 0
-	}
-	if news != "" && recap != "" {
-		news += sectionSep
-	}
-	out, err := hookOutputFor("UserPromptSubmit", news+recap)
-	if err != nil {
-		return 0
-	}
-	env.printf("%s\n", out)
-	return 0
-}
-
-// continuityText answers a continuity question, once per session.
-func continuityText(repo string, payload hookPayload) string {
 	if !isContinuityQuestion(payload.Prompt) {
-		return ""
+		return 0
 	}
 	marker := ""
 	if payload.SessionID != "" {
 		marker = filepath.Join(os.TempDir(), "ctx-prompt-"+sessionKey(payload.SessionID)+".txt")
 		if _, err := os.Stat(marker); err == nil {
-			return ""
+			return 0
 		}
+	}
+	if repo == "" {
+		repo = payload.Cwd
 	}
 	text := RecapText(repo, payload.SessionID)
 	if text == "" {
-		return ""
+		return 0
+	}
+	out, err := hookOutputFor("UserPromptSubmit", "DEVAM SORUSU — ctx recap:\n\n"+fitEnvelope(text))
+	if err != nil {
+		return 0
 	}
 	if marker != "" {
 		os.WriteFile(marker, []byte("1\n"), 0o644)
 	}
-	return "DEVAM SORUSU — ctx recap:\n\n" + fitEnvelope(text)
+	env.printf("%s\n", out)
+	return 0
 }
 
 // globalSecondaryText frames the global layer as a GUEST in a project session.

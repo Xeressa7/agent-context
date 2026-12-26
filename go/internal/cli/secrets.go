@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"github.com/Xeressa7/agent-context/go/internal/memsync"
 )
 
 // Secret detection, shared by validation, the sync gate and the import. The
@@ -41,7 +43,7 @@ var secretRules = []secretRule{
 	{"atanmis anahtar", assigned(`secret|token|key`), isKey},
 }
 
-type secretHit struct{ rule, value string }
+type secretHit = memsync.Finding
 
 // findSecrets reports every value found; callers show only the rule's name.
 func findSecrets(text string) []secretHit {
@@ -57,7 +59,7 @@ func findSecrets(text string) []secretHit {
 				continue
 			}
 			seen[value] = true
-			out = append(out, secretHit{r.name, value})
+			out = append(out, secretHit{Rule: r.name, Value: value})
 		}
 	}
 	return out

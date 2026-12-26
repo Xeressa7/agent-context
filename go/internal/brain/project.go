@@ -22,9 +22,6 @@ const (
 	// ProjectFile identifies a project folder. One file per project, so two
 	// machines never edit a shared list.
 	ProjectFile = "project.yaml"
-	// ConflictsDir keeps the losing side of a merge until an agent reconciles
-	// it. It is never indexed or searched.
-	ConflictsDir = ".conflicts"
 )
 
 // Project is one known project memory.
@@ -34,6 +31,15 @@ type Project struct {
 	Remotes []string
 	Dir     string // physical folder inside the shared repository
 	Root    string // this machine's checkout, "" when unknown
+}
+
+// MemoryRoot is the memory a path of the shared repository belongs to:
+// "projects/<id>/", or "" for the personal one.
+func MemoryRoot(path string) string {
+	if parts := strings.SplitN(path, "/", 3); len(parts) == 3 && parts[0] == ProjectsDir {
+		return ProjectsDir + "/" + parts[1] + "/"
+	}
+	return ""
 }
 
 // Projects lists the known projects in id order.
@@ -206,33 +212,13 @@ func withRemotes(raw []byte, remotes []string) []byte {
 	return []byte(strings.Join(append(lines, line), "\n") + "\n")
 }
 
-// MergeProjectFiles combines two versions of an identity file: keep's own
-// lines, everybody's remotes.
-func MergeProjectFiles(keep, other []byte) []byte {
-	return withRemotes(keep, append(FileRemotes(keep), FileRemotes(other)...))
-}
-
-// FileRemotes reads the remotes out of an identity file.
-func FileRemotes(raw []byte) []string { return parseProject(raw).Remotes }
-
-// AlternativeID is the folder a project moves to when its first choice turns
-// out to be another project's.
-func AlternativeID(remote string) string {
+// alternativeID is the folder name when the first choice is another project's.
+func alternativeID(remote string) string {
 	parts := strings.Split(remote, "/")
 	if len(parts) < 3 {
 		return slug(remote)
 	}
 	return slug(parts[len(parts)-2] + "-" + parts[len(parts)-1])
-}
-
-// MainRemote is the remote a folder was named after.
-func MainRemote(id string, remotes []string) string {
-	for _, r := range remotes {
-		if slug(r[strings.LastIndex(r, "/")+1:]) == id || AlternativeID(r) == id {
-			return r
-		}
-	}
-	return remotes[0]
 }
 
 // Candidate is the git project around start that has no memory yet, with the
@@ -293,7 +279,7 @@ func newProject(brainDir, root, name string) Project {
 	base := slug(repo)
 	candidates := []string{base}
 	if origin != "" {
-		candidates = append(candidates, AlternativeID(origin))
+		candidates = append(candidates, alternativeID(origin))
 	}
 	candidates = append(candidates, base+"-"+hex.EncodeToString(sum[:3]))
 	id := candidates[len(candidates)-1]

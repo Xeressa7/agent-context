@@ -14,9 +14,8 @@ gösterilir, karar kullanıcınındır. Remote push ayrıca PII taraması kapanm
 gündeme bile gelmez.
 
 **Tek istisna ortak hafızanın kendisidir** (`~/.memory`, uzak deposunu kullanıcı
-bir kez tanımlamışsa): `ctx sync` onu arka planda commit'ler ve gönderir; PII/secret
-taraması her dosyada gönderimden önce koşar. Bkz. "Ortak hafıza". Kod depoları için
-kural değişmez.
+bir kez tanımlamışsa): oturum kancaları onu commit'ler ve gönderir; gizli değer taraması
+her dosyada gönderimden önce koşar. Bkz. "Ortak hafıza". Kod depoları için kural değişmez.
 
 ## Geçerlilik: iki bağımsız eksen
 
@@ -624,34 +623,36 @@ elle bağlanır: `ctx project add-remote <adres>`. Makineye özgü yollar
 biliniyorsa `<proje>/.memory` bağı kurulur (Windows: junction) ve `.git/info/exclude`'a
 `/.memory` yazılır — var olan klasör ya da bağ değiştirilmez. `context.yaml` yoksa git
 deposunun uzak adresi eşlenir, projeye hiçbir şey yazılmaz. Bilinmeyen projeye klasör ilk
-notla açılır (`ctx project` elle açar). `$HOME`, geçici dizinler ve git olmayan
-klasörler kişisel katmandadır.
+notla açılır. `$HOME`, geçici dizinler ve git olmayan klasörler kişisel katmandadır.
 
-**`ctx sync`:** commit → fetch → birleştir → gönder. Çalışma ağacında aynı anda ajanlar
-yazdığı için git'in checkout'u kullanılmaz: birleştirme nesne deposunda hesaplanır, her
-dosya yalnız beklenen içeriği taşıyorsa atomik takasla değişir. Araya giren düzenleme
-yerinde kalır ve sonraki turda üç yönlü birleşir. Yarıda ölen birleştirme sonraki koşuda
-kaldığı yerden biter. Zorla gönderme, `reset --hard`, `clean` yoktur.
+**Eşitleme** düz git'tir, bilgisayar başına tek kilitle; zorla gönderme, `reset --hard`,
+`clean`, `stash`, `rebase` yoktur. Kod: `go/internal/memsync`.
 
+- **Oturum başı (çek):** yerel değişiklik commit'lenir, en çok 4 sn'lik fetch, birleştirme,
+  sonra harita. Çevrimdışıysa eldekiyle sürer.
+- **Oturum sonu ve tur sonu (gönder):** arka planda commit → fetch → birleştir → push; push
+  yarışında bir kez yineler. Tur sonunda (`Stop`) yalnız son gönderimden 10 dakika geçtiyse.
+  Gönderecek bir şey yoksa ağa çıkmaz. `CTX_SYNC=off` kapatır, `ctx sync` elle koşturur.
+- **Birleştirme** çalışma ağacına dokunmadan hesaplanır, ileri sarma olarak alınır. Git
+  yazılmakta olan bir dosyanın üstüne yazmayı reddederse her şey yerinde kalır, sonraki koşu
+  yeniden dener. Yarım birleştirme ve çakışma işareti hiç oluşmaz.
 - **Çakışma:** `capture-log.jsonl` ve `profil/Son-Oturum.md` iki tarafı da alır. Diğer
-  dosyalarda yeni olan yerinde kalır, öteki sürüm tam olarak
-  `.conflicts/<yol>.<özet>.md` olur (aranmaz, haritaya girmez); sonraki oturum tek
-  satırla uzlaştırmaya çağrılır. Silme değişikliğe yenilir. Eski kopyadan yazıldığı anlaşılan
-  dosya olduğu gibi kalır, görmediği sürüm kopya olarak yanına konur.
-- **Toplu silme:** bir koşu projeyi bütünüyle ya da en az 10 notu ve notların %30'undan
-  fazlasını silecekse silmeler tutulur; onay `ctx sync --allow-deletions`.
-- **Duran eşitleme:** giriş reddi, başka dal, yarım git işlemi ve yeniden yazılmış uzak
-  geçmiş (temizlenen içerik geri gönderilmesin diye) hemen, bir günü aşan kesinti bekleyen
-  bir şey varsa oturum başında tek satırla söylenir.
-- **Tarama:** bulgu taşıyan dosya bu makinede commit'siz kalır, gerisi gider. Elle atılmış
-  commit, merge ya da yeniden adlandırma da gönderimden önce taranır.
-- **Tetikler:** oturum başı (en çok 5 sn beklenir), not yazımı, oturum sonu ve
-  `ctx schedule install` ile iki dakikada bir. `CTX_SYNC=off` kapatır.
-- Oturum sürerken başka makineden gelen değişiklik bir sonraki mesajda tek satırla
-  söylenir.
-- Bekleyen ve tutulan dosyalar, uzlaşmamış kopyalar ve bağ durumu `ctx doctor`'dadır.
+  dosyada yerel sürüm kalır, öteki sürüm bütünüyle yanına `<not>.md.conflict-<özet>` olarak
+  yazılır (not sayılmaz, aranmaz). Silme, değişikliğe yenilir.
+- **Toplu silme:** bir hafızanın notlarının %80'i (kimlik dosyası da gittiyse yarısı) başka
+  yere taşınmadan silinmişse commit'lenmez, HEAD'den geri yüklenir. Bilerek silmek:
+  `ctx project remove <id>`; büyük ayıklama elle commit ister.
+- **Gizli değer:** yeni bir anahtar/parola ya da geçerli kimlik numarası taşıyan dosya
+  commit'lenmez, gerisi gider. Elle atılmış commit'ler de push'tan önce taranır; bulgu varsa
+  hiçbir şey gönderilmez. E-posta, telefon ve IBAN engellemez.
+- **Oturum başında söylenenler**, konu başına en çok bir satır: her diğer bilgisayarın son
+  kaydı ve projeleri (commit başlığı `sync: <bilgisayar> <tarih>`), birleştirilecek kopya,
+  gönderilmeyen dosya, geri yüklenen klasör, insan bekleyen durum (yarım git işlemi, başka
+  dal, giriş reddi, bir günü aşan bekleme). Ayrıntı `ctx doctor`'da.
 
-Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır; ham dökümler dışarıda kalır, geçmişteki her gizli/kişisel değer tek tek onay ister.
+Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır; ham dökümler
+dışarıda kalır, geçmişteki her gizli değer tek tek onay ister. Eski klasörün yerine bağ:
+`ctx project adopt`.
 
 ## Davranış sözleşmesi
 

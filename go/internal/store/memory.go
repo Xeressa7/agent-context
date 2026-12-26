@@ -25,7 +25,7 @@ const MemoryConfigName = "ctx.yaml"
 // than durable knowledge, .git is plumbing. Project-specific folders go to the
 // memory's own ctx.yaml instead — a hard-coded name here would silently hide
 // another project's notes.
-var structuralSkips = []string{"tasks", "sessions", ".git", brain.ConflictsDir}
+var structuralSkips = []string{"tasks", "sessions", ".git"}
 
 // MemoryConfig reads the memory's own settings; a missing or unreadable file is
 // not an error, it just means defaults.

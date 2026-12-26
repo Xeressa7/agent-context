@@ -27,7 +27,7 @@ Kullanim:
   ctx migrate [--repo YOL] [--dry-run]
   ctx bootstrap --project AD [--memory-path YOL] [--role ...] [--components ...] [--dry-run] [--update-skills]
   ctx bootstrap --global [--memory-path ~/.memory] [--project kisisel] [--dry-run]   (her yerde gorunen kisisel katman)
-  ctx hook index | capture-check | recall | flush | prompt  (oturum kancalari — harness cagirir)
+  ctx hook index | capture-check | recall | flush | prompt | sync  (oturum kancalari — harness cagirir)
    ctx preferences [--repo YOL] [--profile normal|ekonomik|manuel] [--index-budget N]
   ctx audit [--repo YOL] [--top N]       (Geçerli/Tarihçe düzenine geçmesi gereken notlar — salt okunur)
   ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] [--no-lost] (anlattığı kod nottan sonra değişen + andığı ad kodda kalmayan notlar — salt okunur)
@@ -35,10 +35,8 @@ Kullanim:
   ctx self-update [--check]   (canli kurulumu simdi guncelle; --check yalniz bakar)
   ctx version [--json]
   ctx recap [--repo YOL]      (devam sorusu: proje durumu + kisisel kimlik paketi)
-  ctx sync                    (ortak hafizayi diger bilgisayarlarla esitle; normalde arka planda kendisi kosar)
-  ctx project [--name AD]     (bu git projesine ortak hafizada klasor ac)
-  ctx project add-remote ADRES... | remove ID | adopt DIZIN --backup DIZIN [--apply|--undo]
-  ctx schedule install|remove [--dry-run]  (iki dakikada bir arka plan esitlemesi)
+  ctx sync                    (ortak hafizayi diger bilgisayarlarla esitle; normalde kancalar kosturur)
+  ctx project add-remote ADRES... | remove ID | adopt DIZIN --backup DIZIN [--apply]
   ctx rule "kural — gerekce"  (kisisel kurala ekle; ~/.claude/CLAUDE.md importuyla her oturumda)
 
 Butun komutlar Go'da. Eski Turkce bayrak adlari gizli takma ad olarak kabul edilir.
@@ -57,11 +55,6 @@ func run(env cli.Env, args []string) int {
 		return 2
 	}
 
-	switch args[0] {
-	case "sync", "tick", "version", "install", "self-update", "schedule", "help", "-h", "--help":
-	default:
-		cli.RepairShared()
-	}
 	switch args[0] {
 	case "search":
 		return runSearch(env, args[1:])
@@ -91,42 +84,13 @@ func run(env cli.Env, args []string) int {
 		return runSelfUpdate(env, args[1:])
 	case "sync":
 		fs := newFlagSet("sync")
-		opts := cli.SyncOptions{}
-		fs.BoolVar(&opts.Quiet, "quiet", false, "hicbir sey yazma (kancalar)")
-		fs.DurationVar(&opts.Delay, "delay", 0, "baslamadan once bekle")
+		quiet := fs.Bool("quiet", false, "hicbir sey yazma (arka plan)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		return cli.Sync(env, opts)
-	case "tick": // run by the OS scheduler
-		return cli.Tick()
+		return cli.Sync(env, *quiet)
 	case "project":
-		fs := newFlagSet("project")
-		opts := cli.ProjectOptions{}
-		fs.StringVar(&opts.Repo, "repo", "", "projenin dizini")
-		fs.StringVar(&opts.Name, "name", "", "gorunen ad (varsayilan: depo adi)")
-		adopt := cli.AdoptOptions{}
-		fs.StringVar(&adopt.Backup, "backup", "", "[adopt] eski klasorun tasinacagi dizin")
-		fs.BoolVar(&adopt.Apply, "apply", false, "[adopt] tasi ve bagla (yoksa yalniz denetler)")
-		fs.BoolVar(&adopt.Undo, "undo", false, "[adopt] geri al")
-		flags, rest := reorder(fs, args[1:])
-		if err := fs.Parse(flags); err != nil {
-			return 2
-		}
-		switch {
-		case len(rest) > 1 && rest[0] == "add-remote":
-			return cli.ProjectAddRemote(env, opts, rest[1:])
-		case len(rest) == 2 && rest[0] == "remove":
-			return cli.ProjectRemove(env, rest[1])
-		case len(rest) == 2 && rest[0] == "adopt":
-			adopt.Project = rest[1]
-			return cli.ProjectAdopt(env, adopt)
-		}
-		if len(rest) > 0 {
-			fmt.Fprintln(os.Stderr, "Kullanim: ctx project [--name AD] | add-remote <adres>... | remove <id> | adopt <proje-dizini> --backup <dizin> [--apply | --undo]")
-			return 2
-		}
-		return cli.ProjectCreate(env, opts)
+		return runProject(env, args[1:])
 	case "scan-history": // used by scripts/import_memory.py
 		fs := newFlagSet("scan-history")
 		opts := cli.ScanOptions{}
@@ -135,18 +99,6 @@ func run(env cli.Env, args []string) int {
 			return 2
 		}
 		return cli.ScanHistory(env, opts)
-	case "schedule":
-		fs := newFlagSet("schedule")
-		opts := cli.ScheduleOptions{}
-		fs.BoolVar(&opts.Dry, "dry-run", false, "hicbir sey yazma, ne yapacagini goster")
-		flags, rest := reorder(fs, args[1:])
-		if err := fs.Parse(flags); err != nil {
-			return 2
-		}
-		if len(rest) == 1 {
-			opts.Action = rest[0]
-		}
-		return cli.Schedule(env, opts)
 	case "install":
 		if err := newFlagSet("install").Parse(args[1:]); err != nil {
 			return 2
@@ -478,6 +430,30 @@ func runStale(env cli.Env, args []string) int {
 	return cli.Stale(env, opts)
 }
 
+func runProject(env cli.Env, args []string) int {
+	fs := newFlagSet("project")
+	var repo string
+	adopt := cli.AdoptOptions{}
+	fs.StringVar(&repo, "repo", "", "[add-remote] projenin dizini")
+	fs.StringVar(&adopt.Backup, "backup", "", "[adopt] eski klasorun tasinacagi dizin")
+	fs.BoolVar(&adopt.Apply, "apply", false, "[adopt] tasi ve bagla (yoksa yalniz denetler)")
+	flags, rest := reorder(fs, args)
+	if err := fs.Parse(flags); err != nil {
+		return 2
+	}
+	switch {
+	case len(rest) > 1 && rest[0] == "add-remote":
+		return cli.ProjectAddRemote(env, repo, rest[1:])
+	case len(rest) == 2 && rest[0] == "remove":
+		return cli.ProjectRemove(env, rest[1])
+	case len(rest) == 2 && rest[0] == "adopt":
+		adopt.Project = rest[1]
+		return cli.ProjectAdopt(env, adopt)
+	}
+	fmt.Fprintln(os.Stderr, "Kullanim: ctx project add-remote <adres>... | remove <id> | adopt <proje-dizini> --backup <dizin> [--apply]")
+	return 2
+}
+
 func runSelfUpdate(env cli.Env, args []string) int {
 	fs := newFlagSet("self-update")
 	opts := cli.SelfUpdateOptions{}
@@ -521,7 +497,7 @@ func runHook(env cli.Env, args []string) int {
 		return 2
 	}
 	if len(rest) == 0 {
-		fmt.Fprint(os.Stderr, "HATA: hook adi verilmedi (index | capture-check | recall | flush | prompt).\n")
+		fmt.Fprint(os.Stderr, "HATA: hook adi verilmedi (index | capture-check | recall | flush | prompt | sync).\n")
 		return 2
 	}
 	switch rest[0] {
@@ -533,6 +509,8 @@ func runHook(env cli.Env, args []string) int {
 		return cli.HookRecall(env, repo)
 	case "prompt":
 		return cli.HookPrompt(env, repo)
+	case "sync":
+		return cli.HookSync()
 	case "flush":
 		return cli.HookFlush(env, cli.FlushOptions{
 			Repo: repo, Transcript: transcript, Tool: tool, Reason: reason})

@@ -272,10 +272,6 @@ func Validate(env Env, opts ValidateOptions) int {
 		memory = ctx.MemoryPath
 	}
 
-	if opts.Memory != "" && isStagedCheck(memory) {
-		return validateStaged(env, memory)
-	}
-
 	profiles, unknown := activePIIProfiles(store.MemoryConfig(memory).List("pii_profiles"))
 	if len(unknown) > 0 {
 		env.printf("HATA: bilinmeyen pii_profiles: %s (gecerli: %s)\n",
@@ -464,7 +460,7 @@ func Check(memory string, full bool) ([]Finding, error) {
 
 		if full {
 			for _, h := range findSecrets(n.Text) {
-				add("hata", "gizli anahtar gorunumu: "+h.rule)
+				add("hata", "gizli anahtar gorunumu: "+h.Rule)
 			}
 			for _, p := range patterns {
 				if p.match(n.Text) {
@@ -513,7 +509,7 @@ func stateFileSweep(memory string, patterns []piiPattern) []Finding {
 		rel, _ := filepath.Rel(memory, f)
 		rel = filepath.ToSlash(rel)
 		for _, h := range findSecrets(text) {
-			out = append(out, Finding{"hata", rel, "gizli anahtar gorunumu: " + h.rule})
+			out = append(out, Finding{"hata", rel, "gizli anahtar gorunumu: " + h.Rule})
 		}
 		for _, p := range patterns {
 			if p.match(text) {

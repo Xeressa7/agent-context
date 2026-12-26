@@ -18,7 +18,6 @@ type AdoptOptions struct {
 	Project string
 	Backup  string // directory that receives the old folder
 	Apply   bool
-	Undo    bool
 }
 
 // ProjectAdopt replaces a project's old memory folder by the link to its
@@ -43,20 +42,7 @@ func ProjectAdopt(env Env, opts AdoptOptions) int {
 	}
 	old := filepath.Join(project, defaultMemoryDir)
 	backup := filepath.Join(opts.Backup, p.ID+defaultMemoryDir)
-	state := brain.LinkState(p, old)
-	if opts.Undo {
-		if _, err := os.Stat(backup); err != nil || (state != "link" && state != "missing") {
-			return fail("geri alinacak bir sey yok: " + backup)
-		}
-		if state == "link" && os.Remove(old) != nil {
-			return fail("bag kaldirilamadi")
-		}
-		if err := os.Rename(backup, old); err != nil {
-			return fail(err.Error())
-		}
-		env.printf("✓ eski klasor geri kondu: %s\n", old)
-		return 0
-	}
+	state := brain.LinkState(p.Dir, old)
 	if state != "directory" {
 		return fail("`" + old + "` ayri bir klasor degil (durum: " + state + ")")
 	}
@@ -92,7 +78,7 @@ func ProjectAdopt(env Env, opts AdoptOptions) int {
 		return fail("bag kurulamadi, eski klasor yerinde: " + err.Error())
 	}
 	brain.Record(project, p.ID)
-	env.printf("✓ baglandi; eski klasor: %s (geri almak icin ayni komut --undo ile)\n", backup)
+	env.printf("✓ baglandi; eski klasor: %s\n", backup)
 	return 0
 }
 
