@@ -12,7 +12,7 @@ Oturum sonunda capture kararı ver: kalıcı bulgu varsa nota yazıp `ctx close 
 yoksa `ctx close --none "<gerekçe>"` — karar vermemek geçersizdir.
 
 <!-- ctx:index:basla -->
-### Hafıza haritası — agent-context · kapsam: current · 7 not
+### Hafıza haritası — agent-context · kapsam: current · 8 not
 
 Bu bir **harita**, notun kendisi değil: ilgili satırı görünce **o notu aç**. Hedefli arama `ctx search "<sorgu>"`; bütün korpusu topluca yükleme.
 Açık işler `.memory/tasks/OPEN.md` · oturum devamı `.memory/sessions/CURRENT.md`.
@@ -25,6 +25,7 @@ Açık işler `.memory/tasks/OPEN.md` · oturum devamı `.memory/sessions/CURREN
 
 **decisions/**
 - `calisma-kulturu.md` — İyi sonuçları ve düzeltilmiş hataları yeni projeye kısa, koşullu deneyimler olarak taşı.…
+- `dogal-hafiza.md` — Hafıza komut olarak değil arka planda çalışır; kurulum, senkron, güncelleme ve kişisel öğrenme…
 - `genel-katman.md` — Proje hafızasına ek olarak config ile bulunan tek bir genel katman (~/.memory, kind:…
 - `hatirlatma-tetigi.md` — Notları bağlama otomatik getiren kanca kullanıcı mesajıyla değil ajanın dokunduğu dosyayla…
 <!-- ctx:index:bitir -->
