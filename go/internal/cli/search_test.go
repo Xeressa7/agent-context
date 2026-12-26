@@ -161,3 +161,17 @@ func TestSearchErrors(t *testing.T) {
 		t.Errorf("çıktı %q", out2.String())
 	}
 }
+
+func TestQueryWords(t *testing.T) {
+	for query, want := range map[string]string{
+		"hakediş?":                        "hakedis",
+		"yapıt'ın raporu nerede…":         "yapit raporu nerede",
+		"(tahsilat), \"iade\"!":           "tahsilat iade",
+		".env scripts/a_b.py foo.bar --x": ".env scripts/a_b.py foo.bar --x",
+		"? ! …":                           "",
+	} {
+		if got := strings.Join(queryWords(query), " "); got != want {
+			t.Errorf("queryWords(%q) = %q, want %q", query, got, want)
+		}
+	}
+}

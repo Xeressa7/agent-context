@@ -69,15 +69,12 @@ func Search(env Env, opts SearchOptions) int {
 		return 2
 	}
 
-	var words []string
-	for _, w := range strings.Fields(opts.Query) {
-		words = append(words, core.Fold(w))
-	}
+	words := queryWords(opts.Query)
 	if len(words) == 0 {
 		env.printf("HATA: bos sorgu.\n")
 		return 2
 	}
-	phrase := core.Fold(strings.Join(strings.Fields(opts.Query), " "))
+	phrase := strings.Join(words, " ")
 
 	for _, ctx := range layers {
 		hits, err := searchLayer(ctx, opts, words, phrase)
@@ -100,6 +97,24 @@ func Search(env Env, opts SearchOptions) int {
 		}
 	}
 	return 0
+}
+
+// queryWords splits a query into folded words. Sentence punctuation around a
+// word is dropped and a suffix after an apostrophe is cut ("yapIT'in"); marks
+// inside a word stay, because paths and identifiers are searched too.
+func queryWords(query string) []string {
+	var words []string
+	for _, w := range strings.Fields(query) {
+		w = strings.TrimLeft(w, "\"'“”‘’«»([{<¿¡,;:!?…")
+		w = strings.TrimRight(w, "\"'“”‘’«»)]}>,;:!?….")
+		if i := strings.IndexAny(w, "'’"); i > 1 {
+			w = w[:i]
+		}
+		if w != "" {
+			words = append(words, core.Fold(w))
+		}
+	}
+	return words
 }
 
 // searchLayer scores one layer's notes for the query.
