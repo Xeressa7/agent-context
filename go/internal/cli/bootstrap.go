@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
+	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
 // BootstrapOptions mirrors the Python `ctx bootstrap` flags.
@@ -95,10 +96,12 @@ const legacyPreCommit = "#!/bin/sh\n" +
 	"\n" +
 	"exit 0\n"
 
-// ctxWrapper is the single entry point hooks call. The WRAPPER is registered,
-// not an implementation: bin/ctx picks the compiled binary when there is one
-// and Python otherwise, so settings.json survives the migration either way.
+// ctxWrapper is the path hooks call: the live install when there is one,
+// otherwise the checkout's wrapper (bin/ctx), which finds a compiled binary.
 func ctxWrapper() string {
+	if live := update.LiveCommand(); live != "" {
+		return live
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return filepath.Join(".agent-context", "bin", "ctx")
@@ -138,9 +141,10 @@ func firstCommandToken(cmd string) (tok, rest string, ok bool) {
 	return cmd[:idx], strings.TrimSpace(cmd[idx:]), true
 }
 
-// isCtxWrapperPath checks the EXACT shape of our wrapper path: its cleaned
-// components must end in `.agent-context/bin/ctx` (or ctx.bat). A suffix check
-// would accept `fake.agent-context/bin/ctx`, which is somebody else's tool.
+// isCtxWrapperPath checks the EXACT shape of our paths: the cleaned components
+// must end in `.agent-context/bin/ctx` (or ctx.bat), or in the live
+// install's `agent-memory/bin/ctx` (or ctx.exe). A suffix check would accept
+// `fake.agent-context/bin/ctx`, which is somebody else's tool.
 func isCtxWrapperPath(p string) bool {
 	if p == "" || strings.ContainsAny(p, `"'`) {
 		return false
@@ -151,14 +155,22 @@ func isCtxWrapperPath(p string) bool {
 		return false
 	}
 	n := len(parts)
-	return parts[n-3] == ".agent-context" && parts[n-2] == "bin" &&
-		(parts[n-1] == "ctx" || parts[n-1] == "ctx.bat")
+	if parts[n-2] != "bin" {
+		return false
+	}
+	switch parts[n-3] {
+	case ".agent-context":
+		return parts[n-1] == "ctx" || parts[n-1] == "ctx.bat"
+	case update.AppDir:
+		return parts[n-1] == update.BinaryName || parts[n-1] == update.BinaryName+".exe"
+	}
+	return false
 }
 
 // ourHookCommand distinguishes OUR registration from a foreign command that
 // merely mentions "hook <root>" (e.g. `mytool hook index --custom`). The shape
-// is ONE simple command: a quoted or bare wrapper path with the exact
-// `.agent-context/bin/ctx` tail, then `hook <root>`, then only our known
+// is ONE simple command: a quoted or bare path that isCtxWrapperPath
+// accepts, then `hook <root>`, then only our known
 // `--flag value` pairs. Shell meta characters anywhere reject the match.
 func ourHookCommand(cmd, root string) bool {
 	cmd = strings.TrimSpace(cmd)

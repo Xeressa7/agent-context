@@ -8,9 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/cli"
+	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
 const usage = `ctx — agent context araci (Go)
@@ -29,7 +31,9 @@ Kullanim:
    ctx preferences [--repo YOL] [--profile normal|ekonomik|manuel] [--index-budget N]
   ctx audit [--repo YOL] [--top N]       (Geçerli/Tarihçe düzenine geçmesi gereken notlar — salt okunur)
   ctx stale [--repo YOL] [--all | --since TARIH] [--top N]  [--weak] [--no-lost] (anlattığı kod nottan sonra değişen + andığı ad kodda kalmayan notlar — salt okunur)
-   ctx self-update [--check]  (kurulumu güncelle: fetch + fast-forward)
+  ctx install                 (bu binary'yi canli kurulum yap; sonrasi kendini gunceller)
+  ctx self-update [--check]   (canli kurulumu simdi guncelle; --check yalniz bakar)
+  ctx version [--json]
   ctx recap [--repo YOL]      (devam sorusu: proje durumu + kisisel kimlik paketi)
   ctx rule "kural — gerekce"  (kisisel kurala ekle; ~/.claude/CLAUDE.md importuyla her oturumda)
 
@@ -76,6 +80,18 @@ func run(env cli.Env, args []string) int {
 		return runStale(env, args[1:])
 	case "self-update":
 		return runSelfUpdate(env, args[1:])
+	case "install":
+		if err := newFlagSet("install").Parse(args[1:]); err != nil {
+			return 2
+		}
+		return cli.Install(env)
+	case "version":
+		fs := newFlagSet("version")
+		asJSON := fs.Bool("json", false, "makine okur bicim")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		return cli.Version(env, *asJSON)
 	case "rule":
 		out, errOut := env.Out, env.Err
 		if out == nil {
@@ -399,15 +415,34 @@ func runSelfUpdate(env cli.Env, args []string) int {
 	fs := newFlagSet("self-update")
 	opts := cli.SelfUpdateOptions{}
 	fs.BoolVar(&opts.Check, "check", false, "yalniz bak, hicbir sey yazma")
+	fs.BoolVar(&opts.Background, "background", false, "sessiz ve seyrek: vakti gelmediyse hicbir sey yapma")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	return cli.SelfUpdate(env, opts)
 }
 
+// updateTrigger picks the hooks that run once per session: its start and end.
+func updateTrigger(args []string) bool {
+	for _, a := range args {
+		if strings.HasSuffix(a, "precompact") {
+			return false
+		}
+	}
+	return slices.Contains(args, "index") || slices.Contains(args, "flush")
+}
+
+// maybeUpdate is a variable so tests can see when it is called.
+var maybeUpdate = update.MaybeDetached
+
 // runHook dispatches the SessionStart hooks. They live in the binary rather
 // than in copied script files so that a working install needs nothing but ctx.
 func runHook(env cli.Env, args []string) int {
+	// First of all, even before the flags: a build whose hooks are broken still
+	// has to be able to replace itself.
+	if updateTrigger(args) {
+		maybeUpdate()
+	}
 	fs := newFlagSet("hook")
 	var repo, transcript, tool, reason string
 	fs.StringVar(&repo, "repo", "", "manifest aramasinin baslayacagi dizin")

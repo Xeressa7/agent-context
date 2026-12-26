@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -236,7 +237,7 @@ func TestWriteFileAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); !isWindows() && perm != 0o600 { // Windows: yalnız salt-okunur biti
 		t.Errorf("mevcut dosya izni korunmalı, %v", perm)
 	}
 
@@ -261,7 +262,11 @@ func TestWriteFileAtomic(t *testing.T) {
 		go func(data []byte) {
 			defer wg.Done()
 			for i := 0; i < 10; i++ {
-				if err := writeFileAtomic(path, data); err != nil {
+				err := writeFileAtomic(path, data)
+				if isWindows() && errors.Is(err, os.ErrPermission) {
+					continue // Windows yarışı kaybedeni reddeder; ölçülen yarım yazım
+				}
+				if err != nil {
 					errs <- err
 					return
 				}
@@ -308,7 +313,7 @@ func TestIndexWriteKeepsMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); !isWindows() && perm != 0o600 { // Windows: yalnız salt-okunur biti
 		t.Errorf("AGENTS.md izni korunmalı, %v", perm)
 	}
 	noTempLeftovers(t, proj)
