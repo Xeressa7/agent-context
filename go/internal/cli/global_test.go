@@ -212,7 +212,8 @@ func TestRecallGlobalExactPathOnly(t *testing.T) {
 	if got := recall(filepath.Join(home, ".zshrc")); !strings.Contains(got, "~/.memory/facts/tarayici.md") {
 		t.Errorf("~/.zshrc kişisel notu getirmeli:\n%s", got)
 	}
-	if got := recall("/etc/sane.d/airscan.conf"); !strings.Contains(got, "tarayici.md") {
+	// Sürücüsüz yol Windows'ta mutlak değildir.
+	if got := recall("/etc/sane.d/airscan.conf"); !isWindows() && !strings.Contains(got, "tarayici.md") {
 		t.Errorf("mutlak yol kişisel notu getirmeli:\n%s", got)
 	}
 	// Yalnız ad eşleşmesi kişisel katmanda yok.

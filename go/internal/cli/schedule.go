@@ -1,12 +1,11 @@
 package cli
 
 import (
-	"os"
 	"path/filepath"
 	"runtime"
 
-	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/timer"
+	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
 // ScheduleOptions configures `ctx schedule`.
@@ -18,21 +17,14 @@ type ScheduleOptions struct {
 // tickCommand is what the operating system runs: the installed copy, not
 // whichever binary happened to register it.
 func tickCommand() timer.Job {
-	name := "ctx"
-	exe := ctxWrapper()
-	if runtime.GOOS == "windows" {
-		name = "ctx.exe"
-		exe = filepath.Join(installRoot(), "bin", binName())
-	}
-	if live := filepath.Join(filepath.Dir(brain.StateDir()), "bin", name); fileExists(live) {
-		exe = live // the live install directory wins over the source checkout
+	exe := update.LiveInstalled()
+	if exe == "" {
+		exe = ctxWrapper()
+		if runtime.GOOS == "windows" { // the wrapper is a shell script there
+			exe = filepath.Join(filepath.Dir(exe), "ctx.exe")
+		}
 	}
 	return timer.Job{Exe: exe, Args: []string{"tick"}}
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
 }
 
 // Schedule adds or removes the periodic background sync.

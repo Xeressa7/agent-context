@@ -1,16 +1,19 @@
 package cli
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/store"
+	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
 // Note validation comes from THE one engine — the same logic `ctx validate`
@@ -147,6 +150,7 @@ func Doctor(env Env, repo string) int {
 	// forget to rebuild, and every command keeps running the old code — the
 	// output looks right, it is merely the wrong version. This is the one place
 	// that can say so.
+	warns = append(warns, liveReport(env)...)
 	for _, line := range staleBinary() {
 		warns = append(warns, Finding{"uyari", "bin/ctx", line})
 	}
@@ -262,6 +266,7 @@ func doctorGlobal(env Env, g store.Context, legacy string) int {
 	current, err := os.Stat(filepath.Join(g.MemoryPath, "sessions", "CURRENT.md"))
 	check(err == nil && !current.IsDir(), "sessions/CURRENT.md var")
 
+	warns = append(warns, liveReport(env)...)
 	for _, line := range staleBinary() {
 		warns = append(warns, Finding{"uyari", "bin/ctx", line})
 	}
@@ -428,12 +433,55 @@ func gitignoreIgnoresPending(raw string) bool {
 	return ignored
 }
 
+// binName is the checkout build's file name on this platform.
+func binName() string {
+	if runtime.GOOS == "windows" {
+		return "ctx.exe"
+	}
+	return "ctx.bin"
+}
+
+// liveReport prints which build is live and when it was last checked. Updates
+// run silently, so this is where a failing one becomes visible.
+func liveReport(env Env) []Finding {
+	live := update.LiveInstalled()
+	if live == "" {
+		return []Finding{{"uyari", "ctx", "canli kurulum yok, otomatik guncellenmez — `ctx install`"}}
+	}
+	name := store.TildePath(live)
+	var warns []Finding
+	build, err := update.Probe(context.Background(), live)
+	if err != nil {
+		warns = append(warns, Finding{"uyari", name, squeeze(err.Error()) + " — `ctx install`"})
+	} else {
+		state := update.LastState()
+		checked := "henuz yok"
+		if !state.LastSuccess.IsZero() {
+			checked = state.LastSuccess.Local().Format("2006-01-02 15:04")
+		}
+		if update.Disabled() {
+			checked += " (CTX_NO_UPDATE: otomatik guncelleme kapali)"
+		}
+		env.printf("✓ canli ctx: %s — son basarili guncelleme denetimi: %s\n", build, checked)
+		if state.LastError != "" {
+			warns = append(warns, Finding{"uyari", name, "son guncelleme denemesi basarisiz (" +
+				state.LastAttempt.Local().Format("2006-01-02 15:04") + "): " + squeeze(state.LastError)})
+		}
+	}
+	return warns
+}
+
 // staleBinary reports whether the compiled ctx is older than its sources.
 //
 // The install location is fixed (~/.agent-context) rather than derived from the
 // running executable: doctor audits the INSTALLATION, not whichever binary
 // happens to be running, and the two implementations must give the same answer.
+// With a live install the wrapper no longer runs the checkout's binary, so its
+// age does not matter.
 func staleBinary() []string {
+	if update.LiveInstalled() != "" {
+		return nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil

@@ -4,9 +4,17 @@
 # Tek giriş noktası: çağıran taraf hangi binary'nin koştuğunu BİLMEZ.
 # Kancalar, pre-commit ve settings.json hep bu dosyayı çağırır.
 #
+# Önce canlı kurulum (`ctx install`, kendini günceller) denenir; yoksa ya da
+# CTX_DEV=1 ise bu checkout'un kendi binary'si koşar.
+#
 # Kuşak seçimi platforma bağlıdır: Windows kabuklarında (Git Bash/MSYS/Cygwin)
 # önce ctx.exe, sonra ctx.bin aranır; POSIX'te YALNIZ ctx.bin aranır
 # (Windows binary'si POSIX'te çalıştırılamaz).
+LIVE="${XDG_DATA_HOME:-$HOME/.local/share}/agent-memory/bin/ctx"
+if [ "${CTX_DEV:-}" != 1 ] && [ -x "$LIVE" ]; then
+  exec "$LIVE" "$@"
+fi
+
 DIR=$(dirname "$0")
 SISTEM=$(uname -s 2>/dev/null || echo unknown)
 

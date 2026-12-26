@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 	"github.com/Xeressa7/agent-context/go/internal/syncer"
+	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
 const (
@@ -28,9 +30,6 @@ type SyncOptions struct {
 	Quiet bool
 	Delay time.Duration
 }
-
-// afterTick is the hook point for other periodic background work.
-var afterTick []func()
 
 func syncerOptions(memory string) syncer.Options {
 	return syncer.Options{Dir: memory, Scan: memoryScanner(memory), DirLock: withFlushLock,
@@ -77,14 +76,15 @@ func Sync(env Env, opts SyncOptions) int {
 	return 0
 }
 
+// maybeUpdate is a variable so no test reaches the network.
+var maybeUpdate = update.Maybe
+
 // Tick is the periodic background run.
 func Tick() int {
 	if memory := store.GlobalMemory(); memory != "" && !syncOff() {
 		_, _ = syncer.Run(syncerOptions(memory)) // no waiting: a running sync does the work
 	}
-	for _, fn := range afterTick {
-		fn()
-	}
+	maybeUpdate(context.Background())
 	return 0
 }
 
@@ -165,6 +165,11 @@ var launchSync = func(delay, wait time.Duration) {
 	name := strings.ToLower(filepath.Base(exe))
 	if !strings.HasPrefix(name, "ctx") || strings.Contains(name, ".test") {
 		return // embedded in another program: never start that one again
+	}
+	if _, err := os.Stat(exe); err != nil { // replaced by an update meanwhile
+		if exe = update.LiveInstalled(); exe == "" {
+			return
+		}
 	}
 	cmd := exec.Command(exe, "sync", "--quiet", "--delay", delay.String())
 	cmd.Dir = filepath.Dir(exe) // do not hold the project folder open

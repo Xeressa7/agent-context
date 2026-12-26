@@ -1,139 +1,103 @@
 package cli
 
 import (
-	"os"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
-// Kurulum güncellemesi sahte ev + yerel origin ile test edilir: ağ yok,
-// çıktıda hash/time LEAK'i yok — sürüm dizgileri + commit sayısı var.
+// İndirme ve değiştirme go/internal/update'te testlidir. Buradaki testler ağa
+// çıkmaz: test binary'si canlı kurulum değildir.
 
-func updateArea(t *testing.T, installed, remote string) (proj string) {
-	t.Helper()
-	root := t.TempDir()
-	home := filepath.Join(root, "home")
-	proj = filepath.Join(root, "proj")
-	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(proj, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fakeHome(t, home)
-	kok := filepath.Join(home, ".agent-context")
-	uzak := filepath.Join(root, "uzak")
-	if err := os.MkdirAll(uzak, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gitOK(t, uzak, "init", "--quiet")
-	writeFile(t, filepath.Join(uzak, "VERSION"), installed+"\n")
-	writeFile(t, filepath.Join(uzak, "x.txt"), "x\n")
-	gitOK(t, uzak, "add", "-A")
-	gitOK(t, uzak, "commit", "-qm", "kurulu surum")
-	gitOK(t, root, "clone", "--quiet", uzak, kok)
-	if remote != installed {
-		writeFile(t, filepath.Join(uzak, "VERSION"), remote+"\n")
-		gitOK(t, uzak, "add", "-A")
-		gitOK(t, uzak, "commit", "-qm", "yeni surum")
-	}
-	return proj
-}
-
-func TestSelfUpdateCheckCurrent(t *testing.T) {
-	updateArea(t, "9.9.8", "9.9.8")
+func TestSelfUpdateOutsideLiveInstall(t *testing.T) {
+	fakeHome(t, t.TempDir())
 	env, out, _ := testEnv()
-	if code := SelfUpdate(env, SelfUpdateOptions{Check: true}); code != 0 {
-		t.Fatalf("exit = %d: %s", code, out.String())
+	if code := SelfUpdate(env, SelfUpdateOptions{}); code != 2 || !strings.Contains(out.String(), "ctx install") {
+		t.Errorf("exit = %d: %s", code, out.String())
 	}
-	if !strings.Contains(out.String(), "güncel (sürüm 9.9.8)") {
-		t.Errorf("çıktı %q", out.String())
+	env, out, _ = testEnv()
+	if code := SelfUpdate(env, SelfUpdateOptions{Background: true}); code != 0 || out.Len() != 0 {
+		t.Errorf("arka plan sessiz olmalı: %d %q", code, out.String())
+	}
+	t.Setenv("CTX_NO_UPDATE", "1")
+	env, out, _ = testEnv()
+	if code := SelfUpdate(env, SelfUpdateOptions{}); code != 0 || !strings.Contains(out.String(), "kapalı") {
+		t.Errorf("exit = %d: %s", code, out.String())
 	}
 }
 
-func TestSelfUpdateCheckBehind(t *testing.T) {
-	updateArea(t, "9.9.8", "9.9.9")
+func TestVersionJSON(t *testing.T) {
 	env, out, _ := testEnv()
-	if code := SelfUpdate(env, SelfUpdateOptions{Check: true}); code != 0 {
+	if code := Version(env, true); code != 0 {
 		t.Fatalf("exit = %d", code)
 	}
-	if got := out.String(); !strings.Contains(got, "güncelleme var: sürüm 9.9.8 → 9.9.9 (1 commit)") {
-		t.Errorf("çıktı %q", got)
+	var b update.Build
+	if err := json.Unmarshal(out.Bytes(), &b); err != nil || b != update.Current() {
+		t.Errorf("çıktı %q: %v", out.String(), err)
 	}
 }
 
-func TestSelfUpdateApplies(t *testing.T) {
-	updateArea(t, "9.9.8", "9.9.9")
+func TestInstallThenHooksMoveInPlace(t *testing.T) {
+	home := t.TempDir()
+	fakeHome(t, home)
+	settings := filepath.Join(home, ".claude", "settings.json")
+	if _, failed := installHooks(true); failed {
+		t.Fatal("kurulum")
+	}
+	old := settingsCommands(t, home)
+	if !strings.Contains(filepath.ToSlash(old), ".agent-context/bin/ctx") {
+		t.Fatalf("canlı kurulum yokken sarmalayıcı kaydedilmeli: %s", old)
+	}
+
 	env, out, _ := testEnv()
-	if code := SelfUpdate(env, SelfUpdateOptions{}); code != 0 {
+	if code := Install(env); code != 0 {
 		t.Fatalf("exit = %d: %s", code, out.String())
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
+	report, failed := installHooks(true)
+	if failed || strings.Contains(strings.Join(report, "\n"), "eklendi") {
+		t.Fatalf("eski kayıtlar yerinde güncellenmeli:\n%s", strings.Join(report, "\n"))
 	}
-	// TrimSpace: git checkout Windows'ta CRLF yazabilir (autocrlf).
-	if got := strings.TrimSpace(readFile(t, filepath.Join(home, ".agent-context", "VERSION"))); got != "9.9.9" {
-		t.Errorf("VERSION çekilmedi: %q", got)
+	before := readFile(t, settings)
+	if strings.Contains(before, ".agent-context") {
+		t.Errorf("eski yol kaldı:\n%s", before)
 	}
-	if !strings.Contains(out.String(), "güncellendi: sürüm 9.9.8 → 9.9.9") {
-		t.Errorf("çıktı %q", out.String())
+	if n := strings.Count(before, update.AppDir); n != len(hookEntries) {
+		t.Errorf("canlı yol %d kez, %d beklenir:\n%s", n, len(hookEntries), before)
 	}
-}
-
-func TestSelfUpdateRefusesDirty(t *testing.T) {
-	updateArea(t, "9.9.8", "9.9.9")
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, filepath.Join(home, ".agent-context", "kirli.txt"), "elle\n")
-	env, out, _ := testEnv()
-	if code := SelfUpdate(env, SelfUpdateOptions{}); code != 1 {
-		t.Errorf("kirli exit = %d, 1 olmalı: %s", code, out.String())
-	}
-	if !strings.Contains(out.String(), "kirli (1 dosya)") {
-		t.Errorf("çıktı %q", out.String())
-	}
-	if got := readFile(t, filepath.Join(home, ".agent-context", "VERSION")); got != "9.9.8\n" {
-		t.Errorf("kirli ağaçta dosya değişmemeli: %q", got)
+	report, _ = installHooks(true)
+	if strings.ContainsAny(strings.Join(report, "\n"), "+↻") || readFile(t, settings) != before {
+		t.Errorf("ikinci koşum değiştirmemeli:\n%s", strings.Join(report, "\n"))
 	}
 }
 
-func TestSelfUpdateNoGit(t *testing.T) {
-	root := t.TempDir()
-	home := filepath.Join(root, "home")
+func TestDoctorReportsLiveInstall(t *testing.T) {
+	home := t.TempDir()
 	fakeHome(t, home)
-	if err := os.MkdirAll(filepath.Join(home, ".agent-context"), 0o755); err != nil {
-		t.Fatal(err)
+	env, _, _ := testEnv()
+	if warns := liveReport(env); len(warns) != 1 || !strings.Contains(warns[0].Msg, "ctx install") {
+		t.Errorf("eksik kurulum uyarılmalı: %+v", warns)
 	}
-	env, out, _ := testEnv()
-	if code := SelfUpdate(env, SelfUpdateOptions{}); code != 2 {
-		t.Errorf("exit = %d, 2 olmalı", code)
-	}
-	if got := out.String(); !strings.HasPrefix(got, "HATA: kurulum bir git deposu değil: ") {
-		t.Errorf("çıktı %q", got)
-	}
-}
 
-func TestSelfUpdateNoUpstream(t *testing.T) {
-	root := t.TempDir()
-	home := filepath.Join(root, "home")
-	fakeHome(t, home)
-	kok := filepath.Join(home, ".agent-context")
-	if err := os.MkdirAll(kok, 0o755); err != nil {
-		t.Fatal(err)
+	if code := Install(env); code != 0 {
+		t.Fatal("kurulum")
 	}
-	gitOK(t, kok, "init", "--quiet")
-	writeFile(t, filepath.Join(kok, "VERSION"), "9.9.8\n")
-	gitOK(t, kok, "add", "-A")
-	gitOK(t, kok, "commit", "-qm", "ilk")
+	t.Setenv("CTX_TEST_ECHO", `{"build":58,"commit":"1a10b6c8"}`)
+	writeFile(t, filepath.Join(home, ".local", "share", update.AppDir, "update-state.json"),
+		`{"last_attempt":"2026-01-02T03:04:05Z","last_success":"2026-01-01T12:00:00Z","last_error":"HTTP 500"}`)
 	env, out, _ := testEnv()
-	if code := SelfUpdate(env, SelfUpdateOptions{Check: true}); code != 2 {
-		t.Errorf("exit = %d, 2 olmalı", code)
+	warns := liveReport(env)
+	if got := out.String(); !strings.Contains(got, "build 58 · 1a10b6c") || !strings.Contains(got, "2026-01-01") {
+		t.Errorf("canlı build ve son denetim basılmalı: %q", got)
 	}
-	if !strings.Contains(out.String(), "takibi yok") {
-		t.Errorf("çıktı %q", out.String())
+	if len(warns) != 1 || !strings.Contains(warns[0].Msg, "HTTP 500") {
+		t.Errorf("son hata uyarılmalı: %+v", warns)
+	}
+
+	t.Setenv("CTX_TEST_ECHO", "1") // 7 ile çıkar
+	if warns := liveReport(env); len(warns) != 1 || !strings.Contains(warns[0].Msg, "binary çalışmadı") {
+		t.Errorf("çalışmayan canlı binary uyarılmalı: %+v", warns)
 	}
 }

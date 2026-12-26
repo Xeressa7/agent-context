@@ -36,7 +36,7 @@ bulunmalıdır; başka yerdeyse oraya sembolik bağlantı verin. Köprü `PATH`'
 hiç taramaz:
 
 ```sh
-ln -s "$(command -v ctx)" ~/.local/bin/ctx
+ln -s ~/.local/share/agent-memory/bin/ctx ~/.local/bin/ctx   # canlı kurulum (`ctx install`)
 ```
 
 Proje düzeyi için `hooks.json` dosyasını `.codex/hooks.json`, köprüyü

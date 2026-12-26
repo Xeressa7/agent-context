@@ -12,18 +12,22 @@
 # Kurulum: git config core.hooksPath .githooks
 # Atlatma (bilerek): git commit --no-verify
 
-# Aracin KENDISI cagrilir, implementasyonu DEGIL: `bin/ctx` sarmalayicisi
-# derlenmis binary'yi (ctx.exe ya da ctx.bin) calistirir. Boylece bu kanca
-# binary yolundan bagimsiz kalir.
-CTX="$HOME/.agent-context/bin/ctx"
+# Once canli binary, yoksa eski kurulumun sarmalayicisi. Yollar calisma aninda
+# cozulur: hafiza deposu makineler arasinda senkronlanir.
+LIVE="${XDG_DATA_HOME:-$HOME/.local/share}/agent-memory/bin/ctx"
+WRAPPER="$HOME/.agent-context/bin/ctx"
 
-if [ ! -x "$CTX" ] && [ ! -f "$CTX" ]; then
-  echo "pre-commit: ctx bulunamadi ($CTX) — dogrulama ATLANDI." >&2
+if [ "${CTX_DEV:-}" != 1 ] && [ -x "$LIVE" ]; then
+  set -- "$LIVE"
+elif [ -f "$WRAPPER" ]; then
+  set -- sh "$WRAPPER"
+else
+  echo "pre-commit: ctx bulunamadi ($LIVE, $WRAPPER) — dogrulama ATLANDI." >&2
   exit 0
 fi
 
 echo "pre-commit: ctx validate --full koşuyor..."
-if ! sh "$CTX" validate --full --memory "$(git rev-parse --show-toplevel)"; then
+if ! "$@" validate --full --memory "$(git rev-parse --show-toplevel)"; then
   echo "" >&2
   echo "pre-commit: HATA bulundu, commit durduruldu." >&2
   echo "  Duzelt ve tekrar dene; bilerek atlamak icin: git commit --no-verify" >&2
