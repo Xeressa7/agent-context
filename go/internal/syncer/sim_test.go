@@ -29,7 +29,7 @@ type world struct {
 	alive   map[string]string          // token → who wrote it, where
 	dead    map[string]removal         // token → who deleted it while nobody else was changing it
 	seen    map[*clone]map[string]bool // every version of a file a clone ever held
-	fresh   map[string]bool            // during a sync: tokens nobody can have read yet
+	atStart map[string]string          // during a sync: the files as its clone last could have read them
 	history []string
 }
 
@@ -63,6 +63,9 @@ func tokens(text string) map[string]bool {
 // same time and either outcome is fine.
 func (w *world) retire(c *clone, p, before, after string) {
 	w.look(c)
+	// A version that arrived a moment ago cannot have been read: removing it is
+	// a race with the other computer, and the newer version wins.
+	unread := w.atStart != nil && w.atStart[p] != before
 	kept := tokens(after)
 	elsewhere := map[string]bool{}
 	places := []map[string]string{c.files(), w.remoteFiles()}
@@ -90,7 +93,7 @@ func (w *world) retire(c *clone, p, before, after string) {
 		}
 		who := w.alive[tok]
 		delete(w.alive, tok)
-		if !w.fresh[tok] && !elsewhere[tok] {
+		if !unread && !elsewhere[tok] {
 			w.dead[tok] = removal{c, p, c.name + " removed it, written by " + who}
 		}
 	}
@@ -268,17 +271,13 @@ func simulate(t *testing.T, seed int64, turns int) {
 		case 1:
 			at := 1 + w.rng.Intn(14)
 			seen := 0
-			had := tokens(c.all())
+			had := c.files()
 			c.step = func(name string) {
 				if seen++; seen == at {
 					w.log("%s during %s:", c.name, name)
-					// Lines that arrived a moment ago cannot have been read.
-					w.fresh = map[string]bool{}
-					for tok := range tokens(c.all()) {
-						w.fresh[tok] = !had[tok]
-					}
+					w.atStart = had
 					w.act(c)
-					w.fresh = nil
+					w.atStart = nil
 				}
 			}
 			c.sync()
