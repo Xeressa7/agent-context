@@ -465,7 +465,13 @@ func TestNetworkFailures(t *testing.T) {
 	if s := a.pull(); !strings.Contains(s.Problem, "giris") {
 		t.Errorf("refused login: %+v", s)
 	}
-	t.Setenv("GIT_SSH_COMMAND", "sleep 20; #")
+	// The sleeper outlives the stopped git; Windows keeps its folder busy until then.
+	t.Setenv("GIT_SSH_COMMAND", "cd /; sleep 9; #")
+	t.Cleanup(func() {
+		for end := time.Now().Add(15 * time.Second); os.RemoveAll(a.Dir) != nil && time.Now().Before(end); {
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
 	start := time.Now()
 	if s := a.pull(); !s.Offline || s.Problem != "" || time.Since(start) > 9*time.Second {
 		t.Errorf("hanging remote: %+v after %s", s, time.Since(start))
