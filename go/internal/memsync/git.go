@@ -23,7 +23,8 @@ const (
 
 // attributes for every git call here. text=auto leaves files already stored
 // with CRLF alone.
-const attributes = "* text=auto eol=lf\n**/sessions/capture-log.jsonl merge=union\nprofil/Son-Oturum.md merge=union\n"
+const attributes = "* text=auto eol=lf\n**/sessions/capture-log.jsonl merge=union\nprofil/Son-Oturum.md merge=union\n" +
+	"profil/Kurallar.md merge=union\n"
 
 // noDigests leaves raw session digests out, whatever the ignore files say.
 const noDigests = ":(exclude,glob)**/sessions/.pending/**"

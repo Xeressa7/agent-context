@@ -131,7 +131,7 @@ alias olarak çalışmaya devam eder; yardım metninde görünmez.
 | `ctx stale [--all \| --since TARIH] [--weak] [--no-lost]` | Andığı kod nottan sonra değişen (katman 1) ve andığı ad/dosya kodda kalmayan (katman 2, `KAYIP SEMBOL`) notları raporlar; `ctx close` da basar (salt okunur) |
 | `ctx hook recall` | PostToolUse kancası: ajanın okuduğu/değiştirdiği dosyayı anan notları bağlama ekler |
 | `ctx hook prompt` | UserPromptSubmit kancası: yalnız devam sorusunda ("nerede kalmıştık") `ctx recap` cevabını getirir, oturum başına bir kez; başka mesajda sessiz |
-| `ctx hook sync` | Stop kancası: tur bitince, son gönderimden 10 dakika geçtiyse ortak hafızayı arka planda gönderir; beklemez, bir şey yazmaz |
+| `ctx hook sync` | Stop kancası: tur bitince, son gönderimden 3 dakika geçtiyse ortak hafızayı arka planda gönderir; beklemez, bir şey yazmaz |
 | `ctx sync` | Ortak hafızayı diğer bilgisayarlarla eşitler; normalde kancalar kendiliğinden koşturur (SPEC "Ortak hafıza") |
 | `ctx project` | `add-remote` başka depoyu projeye bağlar, `remove` projenin notlarını her bilgisayardan siler, `adopt` eski `.memory` klasörünün yerine bağ koyar |
 | `ctx recap` | Devam sorusu cevabı: proje içinde önce projenin `CURRENT.md`'si, sonra kişisel kimlik paketi |

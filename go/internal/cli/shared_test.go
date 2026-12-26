@@ -415,13 +415,45 @@ func TestSyncLines(t *testing.T) {
 	expect(proj, "baska bir dalda")
 	gitOK(t, mem, "checkout", "-q", "master")
 
-	state := memsync.State{Waiting: time.Now().Add(-25 * time.Hour)}
-	if got := syncLines(hookMemory(), state, store.Layers(home)[0]); !strings.Contains(got, "bir gunden uzun") {
-		t.Errorf("waiting: %q", got)
-	}
 	os.Remove(filepath.Join(proj, ".memory"))
 	writeFile(t, filepath.Join(proj, ".memory", "facts", "x.md"), "x\n")
 	expect(proj, "iki yerde")
+}
+
+func TestPersonalLinesInProjectSession(t *testing.T) {
+	_, mem, proj := sharedArea(t)
+	writeFile(t, filepath.Join(mem, "facts", "tarayici.md.conflict-01234567"), "diger\n")
+	writeFile(t, filepath.Join(mem, "facts", "anahtar.md"), "api_key: abcdefghijklmnopqrstu\n")
+	r := hookMemory()
+	state, err := r.Pull()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := syncLines(r, state, store.Layers(proj)[0])
+	if strings.Contains(got, "\n") || !strings.Contains(got, "tarayici.md.conflict-01234567") || !strings.Contains(got, "facts/anahtar.md") {
+		t.Errorf("lines:\n%s", got)
+	}
+}
+
+func TestProblemLineNeedsADayOfFailedSends(t *testing.T) {
+	friday := time.Now().Add(-72 * time.Hour)
+	if got := problemLine(memsync.State{Waiting: friday, Tried: friday.Add(time.Minute)}); got != "" {
+		t.Errorf("after a weekend: %q", got)
+	}
+	if got := problemLine(memsync.State{Waiting: friday, Tried: friday.Add(25 * time.Hour)}); !strings.Contains(got, "bir gunden uzun") {
+		t.Errorf("failing for a day: %q", got)
+	}
+}
+
+func TestResumeShowsOnlyAProblem(t *testing.T) {
+	_, mem, proj := sharedArea(t)
+	if got := openSession(t, proj, "resume"); got != "" {
+		t.Errorf("healthy: %q", got)
+	}
+	gitOK(t, mem, "checkout", "-q", "-b", "deneme")
+	if got := openSession(t, proj, "resume"); !strings.Contains(got, "baska bir dalda") || strings.Contains(got, "\n") {
+		t.Errorf("problem: %q", got)
+	}
 }
 
 func TestWhenNotesAreSent(t *testing.T) {
@@ -449,6 +481,10 @@ func TestWhenNotesAreSent(t *testing.T) {
 	}
 	HookSync()
 	expect("just sent", 0)
+	state := filepath.Join(mem, ".git", "ctx-sync", "state.json")
+	writeFile(t, state, `{"tried":"`+time.Now().Add(-4*time.Minute).Format(time.RFC3339)+`"}`)
+	HookSync()
+	expect("four minutes later", 1)
 	HookFlush(env, FlushOptions{Reason: "sessionend"})
 	expect("session end", 1)
 	HookFlush(env, FlushOptions{Reason: "precompact"})

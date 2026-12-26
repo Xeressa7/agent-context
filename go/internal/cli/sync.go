@@ -16,7 +16,7 @@ import (
 // background at session end and between turns. CTX_SYNC=off stops all of it.
 
 // sendGap is the least time between two sends within a session.
-const sendGap = 10 * time.Minute
+const sendGap = 3 * time.Minute
 
 func syncedMemory() *memsync.Repo {
 	memory := store.GlobalMemory()

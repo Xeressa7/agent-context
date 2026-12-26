@@ -64,6 +64,11 @@ func HookIndex(env Env, repo string) int {
 	// ~9K copy is pure cost. (startup, clear and compact do need it: after a
 	// compaction earlier hook output survives only as a summary.)
 	if payload.Source == "resume" {
+		if line := problemLine(state); line != "" {
+			if out, err := hookOutput(line); err == nil {
+				env.printf("%s\n", out)
+			}
+		}
 		return 0
 	}
 	layers := store.Layers(repo)

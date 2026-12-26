@@ -37,15 +37,25 @@ func startDir(repo string) string {
 	return wd
 }
 
-// syncLines is at most one line per subject for the memory in use.
-func syncLines(r *memsync.Repo, state memsync.State, ctx store.Context) string {
-	var out []string
+// problemLine says that notes have stopped travelling. Waiting alone is no
+// problem: sends must have kept failing for a day.
+func problemLine(state memsync.State) string {
 	why := state.Problem
-	if why == "" && !state.Waiting.IsZero() && time.Since(state.Waiting) > 24*time.Hour {
+	if why == "" && !state.Waiting.IsZero() && state.Tried.Sub(state.Waiting) > 24*time.Hour {
 		why = "bir gunden uzun suredir bekleyen degisiklikler var"
 	}
-	if why != "" {
-		out = append(out, "Notlar su an diger bilgisayarlara gitmiyor: "+why+". Notlar burada guvende; kullanicinin bilmesi gerekir.")
+	if why == "" {
+		return ""
+	}
+	return "Notlar su an diger bilgisayarlara gitmiyor: " + why + ". Notlar burada guvende; kullanicinin bilmesi gerekir."
+}
+
+// syncLines is at most one line per subject for the memory in use, and one for
+// the personal notes beside a project.
+func syncLines(r *memsync.Repo, state memsync.State, ctx store.Context) string {
+	var out []string
+	if line := problemLine(state); line != "" {
+		out = append(out, line)
 	}
 	if p, ok := oldFolder(ctx); ok {
 		out = append(out, "Bu projenin notlari iki yerde: burada kullanilan `"+filepath.Base(ctx.MemoryPath)+"` eski klasor ve diger bilgisayarlara gitmiyor, "+
@@ -55,25 +65,36 @@ func syncLines(r *memsync.Repo, state memsync.State, ctx store.Context) string {
 		if n := r.TakeRestored(root); n > 0 {
 			out = append(out, "Bu hafizadan topluca silinen "+itoa(n)+" dosya geri yuklendi (`"+defaultMemoryDir+"` bir bagdir; icini silmek asil notlari siler).")
 		}
-		if copies := keptCopies(ctx.MemoryPath); len(copies) > 0 {
-			out = append(out, "`"+recallShownPath(ctx, memsync.CopyOf(copies[0]))+"` iki bilgisayarda farkli degismis; diger surum yaninda: `"+
-				recallShownPath(ctx, copies[0])+"`"+more(len(copies))+". Yalniz onda olan bilgi asil dosyaya tasininca kopya kaldirilir.")
-		}
-		var held []memsync.Held
-		for _, h := range state.Held {
-			if brain.MemoryRoot(h.Path) == root {
-				held = append(held, h)
-			}
-		}
-		if len(held) > 0 {
-			out = append(out, "`"+recallShownPath(ctx, strings.TrimPrefix(held[0].Path, root))+"`"+more(len(held))+
-				" yalniz bu bilgisayarda duruyor: "+held[0].Why+".")
+		out = append(out, openLines(state, ctx, root)...)
+	}
+	if personal, ok := store.GlobalContext(); ok && ctx.Layer != store.LayerGlobal {
+		if lines := openLines(state, personal, ""); len(lines) > 0 {
+			out = append(out, strings.Join(lines, " "))
 		}
 	}
 	if line := peersLine(r.Peers(), state.Offline); line != "" {
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
+}
+
+// openLines names the copies to merge and the files that stay here in one memory.
+func openLines(state memsync.State, ctx store.Context, root string) (out []string) {
+	if copies := keptCopies(ctx.MemoryPath); len(copies) > 0 {
+		out = append(out, "`"+recallShownPath(ctx, memsync.CopyOf(copies[0]))+"` iki bilgisayarda farkli degismis; diger surum yaninda: `"+
+			recallShownPath(ctx, copies[0])+"`"+more(len(copies))+". Yalniz onda olan bilgi asil dosyaya tasininca kopya kaldirilir.")
+	}
+	var held []memsync.Held
+	for _, h := range state.Held {
+		if brain.MemoryRoot(h.Path) == root {
+			held = append(held, h)
+		}
+	}
+	if len(held) > 0 {
+		out = append(out, "`"+recallShownPath(ctx, strings.TrimPrefix(held[0].Path, root))+"`"+more(len(held))+
+			" yalniz bu bilgisayarda duruyor: "+held[0].Why+".")
+	}
+	return out
 }
 
 func more(n int) string {

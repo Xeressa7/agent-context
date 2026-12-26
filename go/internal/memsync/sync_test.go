@@ -225,6 +225,8 @@ func TestConflicts(t *testing.T) {
 	b.write(note, "b surumu\nbir\niki\nuc\ndort\nb eki\n")
 	a.write(log, "a satiri\n")
 	b.write(log, "b satiri\n")
+	a.write("profil/Kurallar.md", "a kurali\n")
+	b.write("profil/Kurallar.md", "b kurali\n")
 	a.remove("projects/app/facts/n1.md")
 	b.write("projects/app/facts/n1.md", "silinirken degisti\n")
 	a.write("projects/app/facts/n2.md", "degisirken silindi\n")
@@ -242,6 +244,9 @@ func TestConflicts(t *testing.T) {
 	}
 	if got := b.read(log); !strings.Contains(got, "a satiri") || !strings.Contains(got, "b satiri") {
 		t.Errorf("log = %q", got)
+	}
+	if got := b.read("profil/Kurallar.md"); !strings.Contains(got, "a kurali") || !strings.Contains(got, "b kurali") {
+		t.Errorf("rules = %q", got)
 	}
 	if b.read("projects/app/facts/n1.md") != "silinirken degisti\n" || b.read("projects/app/facts/n2.md") != "degisirken silindi\n" {
 		t.Error("a deletion won over a change")
@@ -277,6 +282,20 @@ func TestMergeNeverOverwritesAnEdit(t *testing.T) {
 	b.send()
 	if copies := b.copies(); b.read(note) != "yarida duzenleme\n" || len(copies) != 1 || b.read(copies[0]) != "a surumu\n" {
 		t.Errorf("next run: %q %v", b.read(note), copies)
+	}
+}
+
+func TestHeldFileBlockingTheMergeIsNamed(t *testing.T) {
+	m := world(t, "a", "b")
+	a, b := m[0], m[1]
+	note := "projects/app/facts/n0.md"
+	b.write("projects/app/facts/baska.md", "SECRET-bir\n")
+	b.write(note, "SECRET-iki\n")
+	a.write(note, "a surumu\n")
+	a.send()
+	b.sending = false
+	if s, err := b.Pull(); !errors.Is(err, ErrInUse) || !strings.Contains(s.Problem, note) || b.State().Problem != s.Problem {
+		t.Errorf("%+v %v", s, err)
 	}
 }
 

@@ -631,13 +631,13 @@ notla açılır. `$HOME`, geçici dizinler ve git olmayan klasörler kişisel ka
 - **Oturum başı (çek):** yerel değişiklik commit'lenir, en çok 4 sn'lik fetch, birleştirme,
   sonra harita. Çevrimdışıysa eldekiyle sürer.
 - **Oturum sonu ve tur sonu (gönder):** arka planda commit → fetch → birleştir → push; push
-  yarışında bir kez yineler. Tur sonunda (`Stop`) yalnız son gönderimden 10 dakika geçtiyse.
+  yarışında bir kez yineler. Tur sonunda (`Stop`) yalnız son gönderimden 3 dakika geçtiyse.
   Gönderecek bir şey yoksa ağa çıkmaz. `CTX_SYNC=off` kapatır, `ctx sync` elle koşturur.
 - **Birleştirme** çalışma ağacına dokunmadan hesaplanır, ileri sarma olarak alınır. Git
   yazılmakta olan bir dosyanın üstüne yazmayı reddederse her şey yerinde kalır, sonraki koşu
   yeniden dener. Yarım birleştirme ve çakışma işareti hiç oluşmaz.
-- **Çakışma:** `capture-log.jsonl` ve `profil/Son-Oturum.md` iki tarafı da alır. Diğer
-  dosyada yerel sürüm kalır, öteki sürüm bütünüyle yanına `<not>.md.conflict-<özet>` olarak
+- **Çakışma:** `capture-log.jsonl`, `profil/Son-Oturum.md` ve `profil/Kurallar.md` iki tarafı
+  da alır. Diğer dosyada yerel sürüm kalır, öteki sürüm bütünüyle yanına `<not>.md.conflict-<özet>` olarak
   yazılır (not sayılmaz, aranmaz). Silme, değişikliğe yenilir.
 - **Toplu silme:** bir hafızanın notlarının %80'i (kimlik dosyası da gittiyse yarısı) başka
   yere taşınmadan silinmişse commit'lenmez, HEAD'den geri yüklenir. Bilerek silmek:
@@ -648,7 +648,8 @@ notla açılır. `$HOME`, geçici dizinler ve git olmayan klasörler kişisel ka
 - **Oturum başında söylenenler**, konu başına en çok bir satır: her diğer bilgisayarın son
   kaydı ve projeleri (commit başlığı `sync: <bilgisayar> <tarih>`), birleştirilecek kopya,
   gönderilmeyen dosya, geri yüklenen klasör, insan bekleyen durum (yarım git işlemi, başka
-  dal, giriş reddi, bir günü aşan bekleme). Ayrıntı `ctx doctor`'da.
+  dal, giriş reddi, bir günü aşan başarısız gönderim). Sürdürülen oturum yalnız sonuncuyu
+  görür. Ayrıntı `ctx doctor`'da.
 
 Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır; ham dökümler
 dışarıda kalır, geçmişteki her gizli değer tek tek onay ister. Eski klasörün yerine bağ:

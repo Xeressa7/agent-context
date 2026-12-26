@@ -119,15 +119,16 @@ func (r *Repo) locked(wait time.Duration, work func(*State) error) (State, error
 }
 
 func (r *Repo) exchange(s *State) error {
-	if err := r.commit(s); err != nil {
-		return err
-	}
+	err := r.commit(s)
 	r.at("committed")
 	if r.sending {
-		if ahead, _ := r.distance(); ahead == 0 {
+		if ahead, _ := r.distance(); ahead == 0 && err == nil {
 			return nil
 		}
 		s.Tried = time.Now()
+	}
+	if err != nil {
+		return err
 	}
 	s.Offline = false
 	for retry := false; ; retry = true {
@@ -140,7 +141,7 @@ func (r *Repo) exchange(s *State) error {
 			return nil
 		}
 		r.at("fetched")
-		if err := r.merge(); err != nil {
+		if err := r.merge(s); err != nil {
 			return err
 		}
 		r.at("merged")
@@ -314,7 +315,7 @@ func (r *Repo) newFinding(data []byte, versions ...string) string {
 
 // ---------------------------------------------------------------- merge
 
-func (r *Repo) merge() error {
+func (r *Repo) merge(s *State) error {
 	ahead, behind := r.distance()
 	if behind == 0 {
 		return nil
@@ -329,6 +330,11 @@ func (r *Repo) merge() error {
 	}
 	_, err := r.git("merge", "-q", "--ff-only", "--no-autostash", target)
 	if err != nil && strings.Contains(err.Error(), "would be overwritten") {
+		for _, h := range s.Held { // this one will not go away by itself
+			if strings.Contains(err.Error(), "\t"+h.Path+"\n") {
+				s.Problem = "`" + h.Path + "` gonderilemiyor ve baska bir bilgisayarda da degismis, bu yuzden yeni notlar da alinamiyor"
+			}
+		}
 		return ErrInUse
 	}
 	return err
