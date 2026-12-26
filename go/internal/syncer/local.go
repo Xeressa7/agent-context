@@ -355,7 +355,7 @@ func (s *session) guardDeletions(edits []edit, head tree) []edit {
 		}
 	}
 	isNote := func(p string) bool { return strings.HasSuffix(p, ".md") && !isConflictCopy(p) }
-	type count struct{ files, notes, lostFiles, lostNotes int }
+	type count struct{ notes, lostNotes int }
 	counts := map[string]*count{}
 	for p, e := range head {
 		root := MemoryRoot(p)
@@ -364,20 +364,18 @@ func (s *session) guardDeletions(edits []edit, head tree) []edit {
 			c = &count{}
 			counts[root] = c
 		}
-		c.files++
 		if isNote(p) {
 			c.notes++
 		}
-		if _, moved := s.bases[p]; gone[p] && !moved && !alive[e.oid] {
-			c.lostFiles++
-			if isNote(p) {
-				c.lostNotes++
-			}
+		if _, moved := s.bases[p]; gone[p] && !moved && !alive[e.oid] && isNote(p) {
+			c.lostNotes++
 		}
 	}
 	held := map[string]bool{}
 	for root, c := range counts {
-		whole := root != "" && c.lostFiles > 0 && (c.lostFiles == c.files || (gone[root+brain.ProjectFile] && !alive[head[root+brain.ProjectFile].oid]))
+// Without an identity file the folder is not a project, just notes.
+		id, isProject := head[root+brain.ProjectFile]
+		whole := root != "" && isProject && gone[root+brain.ProjectFile] && !alive[id.oid]
 		if whole || (c.lostNotes >= massDeletion && c.lostNotes*100 > c.notes*massDeletionShare) {
 			held[root] = true
 			s.held = append(s.held, Held{Path: strings.TrimSuffix(root, "/"),
