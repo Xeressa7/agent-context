@@ -10,6 +10,9 @@ kütüphanesi dışında bağımlılık istemez.
 | Hermes hook | `ctx` çağrısı | Davranış |
 |---|---|---|
 | `pre_llm_call` | `ctx hook index --repo <oturum cwd>` | Oturumun **ilk turunda bir kez**, `< 9000` karakter haritayı `{"context": ...}` ile kullanıcı mesajına enjekte eder. |
+| `pre_llm_call` (kurallar) | — (dosya okur) | `~/.memory/profil/Kurallar.md` (ya da `rules_file`) varsa ilk tura **önce o** eklenir (`< 6000` karakter). Claude Code'daki `~/.claude/CLAUDE.md` importunun karşılığıdır; `inject_rules: false` kapatır. |
+| `pre_llm_call` (alt ajan) | yalnız kurallar | `platform == "subagent"` ise harita enjekte edilmez, yalnızca kurallar verilir (harita liderin aracı; her çocuğa ~9k maliyet olurdu). |
+| `pre_llm_call` (capture-check) | `ctx hook capture-check --repo <oturum cwd>` | **Varsayılan kapalı.** `capture_check: true` ise ilk tura, karar verilmeden kapanan önceki oturumun uyarısı eklenir (`< 2000` karakter). |
 | `transform_tool_result` | `ctx hook recall --repo <oturum cwd>` | `read_file`, `write_file`, `patch` sonucuna, dosyayı anan not listesini (`< 4000` karakter) ekler. Düz metin sonuca `\n\n` ile eklenir; JSON nesne sonucunun mevcut alanları korunup `agent_context` alanına yazılır. |
 | `on_session_finalize` | `ctx hook flush --tool hermes --reason sessionend --repo <oturum cwd>` | **Varsayılan kapalı.** `flush_on_finalize: true` ise oturum kapanışında ham döküm devrini çalıştırır. |
 
@@ -51,8 +54,8 @@ resmi plugin-hooks belgesiyle doğrulandı:
 - **`PreCompact`:** Yok; `post_compaction` yalnız sıkıştırma sonrası
   gözlemcidir, öncesinde ham döküm alamaz.
 - **`on_session_end`:** Adına rağmen tur sonudur; flush buraya bağlanmadı.
-- **`ctx hook capture-check`:** Bu ince adaptörde bağlanmadı (yalnız `index`,
-  `recall`, isteğe bağlı `flush`).
+- **`ctx hook capture-check`:** Bağlı, ama **varsayılan kapalı** (`capture_check:
+  true` ile açılır); ilk tura eklenir, ayrı bir olay gerektirmez.
 - **Diğer dosya araçları:** `search_files` ve `skill_manage` recall tetiklemez;
   yalnız `read_file`, `write_file`, `patch` bağlıdır.
 
@@ -110,6 +113,12 @@ hermes plugins config agent-context
   Bu, `ctx` tarafında `hermes sessions export --redact` ile ham oturum
   dökümünü `sessions/.pending/` altına yazar; **varsayılan kapalıdır** ve
   açıkça istenmeden çalışmaz.
+- `inject_rules` (`bool`, varsayılan `true`): `~/.memory/profil/Kurallar.md`
+  (ya da `rules_file`) ilk tura eklenir. Dosya yoksa hiçbir şey olmaz.
+- `rules_file` (`str`, boş): kurallar dosyasının **mutlak** yolu; boşsa
+  `~/.memory/profil/Kurallar.md`. Göreli bir değer yok sayılır.
+- `capture_check` (`bool`, varsayılan `false`): `true` iken ilk turda
+  `ctx hook capture-check` çalıştırılır ve çıktısı bağlama eklenir.
 
 ## Güvenlik ve sınırlar
 
@@ -125,9 +134,10 @@ hermes plugins config agent-context
   `agent_id`), oturum cwd'si, `source` ve dokunulan dosya yolu gider. Kullanıcı
   mesajı, konuşma geçmişi ve tool sonucu stdin/argv'ye yazılmaz; plugin log
   tutmaz, dosya yazmaz.
-- **Bütçe:** Harita oturum başına bir kez ve en fazla 9000 karakter; recall
-  sonuca en fazla 4000 karakter ekler; tek `ctx` çıktısı 200 KB'ı geçerse yok
-  sayılır. V4A `patch` en fazla 8 dosya yolu işler; yinelenen yollar tekilleş-
+- **Bütçe:** Harita oturum başına bir kez ve en fazla 9000 karakter; kurallar
+  en fazla 6000; capture-check uyarısı en fazla 2000; recall sonuca en fazla
+  4000 karakter ekler; tek `ctx` çıktısı 200 KB'ı geçerse yok sayılır. V4A
+  `patch` en fazla 8 dosya yolu işler; yinelenen yollar tekilleş-
   tirilir. Görülen oturum kümesi bellekte 512 ile sınırlıdır.
 - **Bilinen sınırlar:** `transform_tool_result` Hermes'te ilk string dönüşü
   kullanır; başka bir plugin de string döndürürse recall sonucu seçilmeyebilir.

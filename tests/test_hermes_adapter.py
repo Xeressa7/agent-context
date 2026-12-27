@@ -1377,5 +1377,137 @@ class RealCtxIntegrationTests(unittest.TestCase):
             self.assertFalse(pending.exists())
 
 
+class RulesAndCaptureTests(AdapterCase):
+    """Kurallar.md injection (Claude's CLAUDE.md import) and capture-check."""
+
+    def write_rules(self, text="KURAL: kisa yanit — gerekce"):
+        path = self.home / ".memory" / "profil" / "Kurallar.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_rules_are_prepended_to_index_on_first_turn(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "HARITA"
+        self.write_rules("KURAL: kisa yanit")
+        ctx = self.make_plugin()
+
+        out = ctx.hooks["pre_llm_call"][0](
+            session_id="r1", is_first_turn=True, platform="cli"
+        )
+
+        self.assertIsNotNone(out)
+        self.assertTrue(out["context"].startswith(self.mod.RULES_HEADER))
+        self.assertIn("KURAL: kisa yanit", out["context"])
+        self.assertTrue(out["context"].endswith("HARITA"))
+        self.assertEqual(
+            [c["argv"] for c in self.calls()],
+            [["hook", "index", "--repo", str(self.project)]],
+        )
+
+    def test_rules_are_clipped_to_budget(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "HARITA"
+        self.write_rules("K" * (self.mod.MAX_RULES_CHARS + 5000))
+        ctx = self.make_plugin()
+
+        out = ctx.hooks["pre_llm_call"][0](session_id="r2", is_first_turn=True)
+
+        self.assertIsNotNone(out)
+        self.assertIn("[... kurallar kirpildi]", out["context"])
+        self.assertLessEqual(
+            len(out["context"]), len(self.mod.RULES_HEADER) + self.mod.MAX_RULES_CHARS + 8
+        )
+
+    def test_rules_file_config_overrides_default_path(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "HARITA"
+        custom = self.tmp / "custom-rules.md"
+        custom.write_text("OZEL KURAL", encoding="utf-8")
+        ctx = self.make_plugin(config={"rules_file": str(custom)})
+
+        out = ctx.hooks["pre_llm_call"][0](session_id="r3", is_first_turn=True)
+
+        self.assertIn("OZEL KURAL", out["context"])
+
+    def test_inject_rules_false_skips_rules(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "HARITA"
+        self.write_rules("KURAL: gizli")
+        ctx = self.make_plugin(config={"inject_rules": False})
+
+        out = ctx.hooks["pre_llm_call"][0](session_id="r4", is_first_turn=True)
+
+        self.assertEqual(out, {"context": "HARITA"})
+
+    def test_rules_survive_when_index_is_empty(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_MODE"] = "garbage"
+        self.write_rules("KURAL: yalniz kural")
+        ctx = self.make_plugin()
+
+        out = ctx.hooks["pre_llm_call"][0](session_id="r5", is_first_turn=True)
+
+        self.assertEqual(out, {"context": self.mod.RULES_HEADER + "KURAL: yalniz kural"})
+
+    def test_subagent_gets_rules_only_without_calling_ctx(self):
+        self.install_default_ctx()
+        self.write_rules("KURAL: alt ajan")
+        ctx = self.make_plugin()
+
+        out = ctx.hooks["pre_llm_call"][0](
+            session_id="sub1", is_first_turn=True, platform="subagent"
+        )
+
+        self.assertEqual(
+            out, {"context": self.mod.RULES_HEADER + "KURAL: alt ajan"}
+        )
+        self.assertEqual(self.calls(), [])
+
+    def test_subagent_without_rules_gets_nothing(self):
+        self.install_default_ctx()
+        ctx = self.make_plugin()
+
+        out = ctx.hooks["pre_llm_call"][0](
+            session_id="sub2", is_first_turn=True, platform="subagent"
+        )
+
+        self.assertIsNone(out)
+        self.assertEqual(self.calls(), [])
+
+    def test_capture_check_is_opt_in_and_appended(self):
+        self.install_default_ctx()
+        os.environ["FAKE_CTX_TEXT"] = "BAGLAM"
+        ctx = self.make_plugin(config={"capture_check": True})
+
+        out = ctx.hooks["pre_llm_call"][0](
+            session_id="c1", is_first_turn=True, platform="cli"
+        )
+
+        self.assertIsNotNone(out)
+        self.assertEqual(
+            [c["argv"] for c in self.calls()],
+            [
+                ["hook", "index", "--repo", str(self.project)],
+                ["hook", "capture-check", "--repo", str(self.project)],
+            ],
+        )
+        self.assertEqual(out["context"].count("BAGLAM"), 2)
+
+    def test_capture_check_off_by_default(self):
+        self.install_default_ctx()
+        ctx = self.make_plugin()
+
+        out = ctx.hooks["pre_llm_call"][0](
+            session_id="c2", is_first_turn=True, platform="cli"
+        )
+
+        self.assertEqual(out, {"context": "BAĞLAM"})
+        self.assertEqual(
+            [c["argv"] for c in self.calls()],
+            [["hook", "index", "--repo", str(self.project)]],
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

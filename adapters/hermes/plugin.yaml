@@ -1,10 +1,11 @@
 name: agent-context
 kind: standalone
-version: "0.1.0"
+version: "0.2.0"
 description: >-
-  Thin bridge to the agent-context `ctx` CLI. Injects the project/personal
-  memory map once at session start and appends recalled notes after file
-  reads/edits. Optional, default-off session-end raw digest handoff.
+  Thin bridge to the agent-context `ctx` CLI. Injects the user's rules
+  (Kurallar.md) and the project/personal memory map once at session start,
+  appends recalled notes after file reads/edits. Optional pending-capture
+  warning and default-off session-end raw digest handoff.
 author: agent-context
 provides_tools: []
 provides_hooks:
@@ -15,6 +16,17 @@ config_schema:
   ctx_bin:
     type: str
     description: "Absolute path to the ctx executable. Empty uses ~/.local/bin/ctx (never PATH); an invalid explicit value is skipped, never falls back."
+  inject_rules:
+    type: bool
+    default: true
+    description: "Inject ~/.memory/profil/Kurallar.md at the first turn of every session and subagent. Inert when the file is absent."
+  rules_file:
+    type: str
+    description: "Absolute path to the rules file. Empty uses ~/.memory/profil/Kurallar.md."
+  capture_check:
+    type: bool
+    default: false
+    description: "Opt-in: run `ctx hook capture-check` on the first turn and append the pending-capture warning."
   flush_on_finalize:
     type: bool
     default: false

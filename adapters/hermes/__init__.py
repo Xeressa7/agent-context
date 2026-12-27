@@ -4,9 +4,12 @@ Hook signatures are verified against the installed Hermes sources
 (hermes_cli/plugins.py VALID_HOOKS, agent/turn_context.py, tools/calls.py,
 hermes_cli/lifecycle.py) and the official plugin-hooks docs:
 
-- pre_llm_call: first turn of a session only; runs `ctx hook index` with the
-  session cwd, returns {"context": ...} so Hermes injects the map. The native
-  on_session_start hook is observer-only and cannot inject.
+- pre_llm_call: first turn of a session only; injects the user's rules
+  (Kurallar.md, the counterpart of Claude Code's ~/.claude/CLAUDE.md import)
+  and, for main sessions, runs `ctx hook index` with the session cwd and
+  returns {"context": ...} so Hermes injects the map. Subagents get the rules
+  only. Optional `ctx hook capture-check` appends the pending-capture warning.
+  The native on_session_start hook is observer-only and cannot inject.
 - transform_tool_result: after read_file/write_file/patch; runs
   `ctx hook recall` and appends the recalled note list to the tool result.
   post_tool_call is observer-only (its return is ignored), hence the transform.
@@ -43,6 +46,12 @@ RECALL_EVENT = "PostToolUse"
 # note list and never gets to dominate a tool result.
 MAX_INDEX_CHARS = 9000
 MAX_RECALL_CHARS = 4000
+# The user's rules (Kurallar.md) are the Hermes counterpart of Claude Code's
+# ~/.claude/CLAUDE.md import: read fresh every first turn, main sessions and
+# subagents alike (see rules.go upstream for the rationale).
+MAX_RULES_CHARS = 6000
+# capture-check is the pending-digest nudge, never a payload.
+MAX_CAPTURE_CHARS = 2000
 MAX_OUTPUT_BYTES = 200_000
 MAX_SEEN_SESSIONS = 512
 MAX_RETRY_SESSIONS = 512
@@ -60,6 +69,11 @@ MAX_PATH_CHARS = 512
 BEGIN_PATCH = "*** Begin Patch"
 END_PATCH = "*** End Patch"
 PATCH_HEADER = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.*)$")
+
+RULES_HEADER = (
+    "KULLANICI KURALLARI (agent-context `profil/Kurallar.md` — her oturumda "
+    "ve alt ajanlarda gecerli):\n"
+)
 
 
 def _get_config(plugin_ctx: Any, key: str, default: Any = None) -> Any:
@@ -405,6 +419,35 @@ def _clip(text: str, limit: int, marker: str) -> str:
     return text[: limit - len(marker)] + marker
 
 
+def _rules_file(plugin_ctx: Any) -> Optional[Path]:
+    """Absolute rules path: configured rules_file, else ~/.memory/profil/Kurallar.md."""
+    try:
+        raw = _get_config(plugin_ctx, "rules_file", "")
+        if isinstance(raw, str) and raw.strip():
+            candidate = Path(os.path.expanduser(raw.strip()))
+            return candidate if candidate.is_absolute() else None
+        return Path.home() / ".memory" / "profil" / "Kurallar.md"
+    except Exception:
+        return None
+
+
+def _rules_context(plugin_ctx: Any) -> Optional[str]:
+    """The user's always-on rules as first-turn context, or None when absent."""
+    try:
+        if not _as_bool(_get_config(plugin_ctx, "inject_rules", True)):
+            return None
+        path = _rules_file(plugin_ctx)
+        if path is None or not path.is_file():
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            return None
+        text = _clip(text, MAX_RULES_CHARS, "\n[... kurallar kirpildi]")
+        return RULES_HEADER + text
+    except Exception:
+        return None
+
+
 def _safe_repo_path(raw: str, base: str, root: Optional[str] = None) -> Optional[str]:
     """Resolve a relative path against base, bounded by the repo root."""
     try:
@@ -560,6 +603,7 @@ def register(ctx) -> None:
     def _on_pre_llm_call(
         session_id: str = "",
         is_first_turn: bool = False,
+        platform: str = "",
         **_: Any,
     ) -> Optional[dict[str, str]]:
         try:
@@ -574,6 +618,17 @@ def register(ctx) -> None:
                 bin_path = _resolve_ctx_bin(ctx)
                 if not bin_path:
                     return None
+                rules = _rules_context(ctx)
+                # Subagents get the rules only. Claude parity: the map is the
+                # lead's tool and would cost every child ~9k chars.
+                if (platform or "").strip().lower() == "subagent":
+                    if not rules:
+                        return None
+                    succeeded = True
+                    return {"context": rules}
+                parts: list[str] = []
+                if rules:
+                    parts.append(rules)
                 payload = {
                     "session_id": session,
                     "cwd": cwd,
@@ -586,11 +641,30 @@ def register(ctx) -> None:
                     COMMAND_TIMEOUT,
                 )
                 text = _envelope_context(stdout, INDEX_EVENT)
-                if not text:
+                if text:
+                    parts.append(
+                        _clip(text, MAX_INDEX_CHARS, "\n[... ctx haritasi kirpildi]")
+                    )
+                if _as_bool(_get_config(ctx, "capture_check", False)):
+                    capture_out = _run_ctx(
+                        bin_path,
+                        ["hook", "capture-check", "--repo", cwd],
+                        payload,
+                        COMMAND_TIMEOUT,
+                    )
+                    capture = _envelope_context(capture_out, INDEX_EVENT)
+                    if capture:
+                        parts.append(
+                            _clip(
+                                capture,
+                                MAX_CAPTURE_CHARS,
+                                "\n[... kapanis uyarisi kirpildi]",
+                            )
+                        )
+                if not parts:
                     return None
-                text = _clip(text, MAX_INDEX_CHARS, "\n[... ctx haritasi kirpildi]")
                 succeeded = True
-                return {"context": text}
+                return {"context": "\n\n".join(parts)}
             finally:
                 _finish_session(session, succeeded)
         except Exception:
