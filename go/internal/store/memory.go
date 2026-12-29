@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/core"
 )
 
@@ -72,14 +73,15 @@ func WalkNotes(memory string) ([]NoteFile, error) {
 	// WalkDir kök symlink'ini izlemez, bu yüzden kökü önce çöz. Kırık veya
 	// döngülü symlink'te hatayı yutmak sessiz boş hafızaya yol açar; hatayı
 	// çağırana döndür. Normal dizin/yol ve eksik kök davranışı değişmez.
-	root, err := filepath.EvalSymlinks(memory)
-	if err != nil {
+	root := brain.Physical(memory)
+	if _, err := os.Stat(root); err != nil {
 		return nil, err
 	}
 	skip := SkipDirs(root)
+	personal := IsPersonal(root)
 	var notes []NoteFile
 
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -98,6 +100,11 @@ func WalkNotes(memory string) ([]NoteFile, error) {
 		}
 		if d.IsDir() {
 			if _, hit := skip[d.Name()]; hit {
+				return fs.SkipDir
+			}
+			// The project memories stored beside the personal notes are not
+			// personal notes.
+			if personal && rel == brain.ProjectsDir {
 				return fs.SkipDir
 			}
 			return nil

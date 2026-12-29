@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
+	"github.com/Xeressa7/agent-context/go/internal/memsync"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
@@ -53,10 +54,21 @@ func hookOutputFor(event, context string) (string, error) {
 // the harness-less tools and this one never disagree.
 func HookIndex(env Env, repo string) int {
 	payload := readHookPayload(env)
+	// Before anything else: notes written on another computer must be on the
+	// map below.
+	shared, state := hookMemory(), memsync.State{}
+	if shared != nil {
+		state, _ = shared.Pull()
+	}
 	// On resume the transcript already holds the first injection; a second
 	// ~9K copy is pure cost. (startup, clear and compact do need it: after a
 	// compaction earlier hook output survives only as a summary.)
 	if payload.Source == "resume" {
+		if line := problemLine(state); line != "" {
+			if out, err := hookOutput(line); err == nil {
+				env.printf("%s\n", out)
+			}
+		}
 		return 0
 	}
 	layers := store.Layers(repo)
@@ -90,6 +102,15 @@ func HookIndex(env Env, repo string) int {
 		}
 		if body := layerMap(g, g.Data.Int("index_budget", globalIndexBudget)); body != "" {
 			tail = append(tail, globalSecondaryText(g, body))
+		}
+	}
+
+	if hint := firstNoteHint(repo, primary); hint != "" {
+		tail = append(tail, hint)
+	}
+	if shared != nil {
+		if lines := syncLines(shared, state, primary); lines != "" {
+			tail = append(tail, lines)
 		}
 	}
 

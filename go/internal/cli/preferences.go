@@ -2,8 +2,10 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
 
@@ -153,6 +155,9 @@ func Preferences(env Env, opts PreferencesOptions) int {
 		env.printf("profil: %s · harita bütçesi: %d karakter · otomatik harita: %s\n",
 			profileName(budget, auto), budget, state)
 		return 0
+	}
+	if ctx.ManifestPath == "" && ctx.Layer == store.LayerProject {
+		ctx.ManifestPath = filepath.Join(ctx.MemoryPath, brain.ProjectFile)
 	}
 	if ctx.ManifestPath == "" {
 		env.printf("HATA: genel katmanin ayarlari %s icinde (index_budget, index_style, "+

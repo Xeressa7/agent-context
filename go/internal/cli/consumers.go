@@ -18,10 +18,10 @@ import (
 // deadConsumerEntries lists `consumers` entries that resolve to no manifest.
 // A roof-relative entry is born dead and ConsumerManifests silently skips it,
 // so the refresh never reaches that repo.
-func deadConsumerEntries(memory string) []string {
+func deadConsumerEntries(ctx store.Context) []string {
 	var dead []string
-	for _, rel := range store.MemoryConfig(memory).List("consumers") {
-		candidate := filepath.Join(memory, filepath.FromSlash(rel), store.ManifestName)
+	for _, rel := range store.MemoryConfig(ctx.MemoryPath).List("consumers") {
+		candidate := filepath.Join(ctx.ConsumerBase(), filepath.FromSlash(rel), store.ManifestName)
 		if info, err := os.Stat(candidate); err != nil || info.IsDir() {
 			dead = append(dead, rel)
 		}
@@ -42,7 +42,7 @@ func undiscoveredConsumers(ctx store.Context) []string {
 	for _, m := range ConsumerManifests(ctx) {
 		known[m] = true
 	}
-	repoDir := filepath.Dir(ctx.ManifestPath)
+	repoDir := ctx.ProjectDir()
 	roots := []string{filepath.Dir(ctx.MemoryPath), repoDir, filepath.Dir(filepath.Dir(ctx.MemoryPath))}
 	seenRoot := map[string]bool{}
 	var found []string

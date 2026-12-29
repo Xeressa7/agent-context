@@ -29,6 +29,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Setenv("CTX_GLOBAL", "off")
+	launchSend = func() {} // no test starts a process
 	os.Unsetenv("CTX_NO_UPDATE")
 	// A real live install must not be visible; fakeHome clears this.
 	os.Setenv("XDG_DATA_HOME", filepath.Join(os.TempDir(), "ctx-test-no-data-home"))

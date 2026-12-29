@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xeressa7/agent-context/go/internal/brain"
 	"github.com/Xeressa7/agent-context/go/internal/core"
 	"github.com/Xeressa7/agent-context/go/internal/store"
 )
@@ -353,7 +354,10 @@ func matchPathRef(ref string, files []string) []string {
 // umbrella holds yapit-server and yapit-client side by side). The memory repo
 // is not code.
 func codeRepos(ctx store.Context, repo string) ([]codeRepo, error) {
-	boundary := filepath.Dir(ctx.ManifestPath)
+	boundary := ctx.ProjectDir()
+	if boundary == "" {
+		return nil, nil // a shared project with no checkout on this machine
+	}
 	mem, _ := filepath.Abs(ctx.MemoryPath)
 	seen := map[string]bool{}
 	var out []codeRepo
@@ -407,7 +411,10 @@ func stalenessRepos(ctx store.Context, repo string) ([]codeRepo, error) {
 	if len(repos) > 0 {
 		return repos, nil
 	}
-	boundary := filepath.Dir(ctx.ManifestPath)
+	boundary := ctx.ProjectDir()
+	if boundary == "" {
+		return nil, nil
+	}
 	_, dotGitErr := os.Stat(filepath.Join(boundary, ".git"))
 	if dotGitErr == nil || insideGit(repo) || insideGit(boundary) {
 		return nil, errors.New("kod deposu bulunamadi ama dizin bir git deposu icinde gorunuyor — staleness kontrolu yapilamadi")
@@ -454,7 +461,10 @@ func repoCommits(r codeRepo, since time.Time) map[string][]codeCommit {
 // the frontmatter `updated` date when git does not know it.
 func noteTimes(memory string, notes []store.Note) map[string]time.Time {
 	out := map[string]time.Time{}
-	raw := git(memory, "-c", "core.quotepath=off", "log", "--format=%x1e%ct", "--name-only", "--relative")
+	// The memory may be a folder of a larger repository, reached through a
+	// link: git needs the real path, and only this folder's history counts.
+	memory = brain.Physical(memory)
+	raw := git(memory, "-c", "core.quotepath=off", "log", "--format=%x1e%ct", "--name-only", "--relative", "--", ".")
 	for _, block := range strings.Split(raw, "\x1e") {
 		lines := strings.Split(strings.TrimSpace(block), "\n")
 		unix, err := strconv.ParseInt(strings.TrimSpace(lines[0]), 10, 64)
@@ -470,7 +480,7 @@ func noteTimes(memory string, notes []store.Note) map[string]time.Time {
 	}
 	// Not `status --porcelain`: git() trims the output, and the first line's
 	// leading status blank goes with it.
-	dirty := git(memory, "-c", "core.quotepath=off", "diff", "--name-only", "HEAD") + "\n" +
+	dirty := git(memory, "-c", "core.quotepath=off", "diff", "--name-only", "--relative", "HEAD", "--", ".") + "\n" +
 		git(memory, "-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard")
 	for _, f := range strings.Split(dirty, "\n") {
 		if f = strings.TrimSpace(f); f != "" {
@@ -607,21 +617,17 @@ func printStale(env Env, ctx store.Context, hits []staleHit, window string, top 
 	}
 	env.printf("⚠ BAYAT OLABILIR — notun andigi kod nottan sonra degisti (%d guclu, %d zayif · %s):\n",
 		len(strong), weakCount, window)
-	base := filepath.Dir(ctx.ManifestPath)
 	for i, h := range shownHits {
 		if top > 0 && i == top {
 			env.printf("  … +%d not daha: `ctx stale`\n", len(shownHits)-top)
 			break
 		}
-		shown := filepath.Join(ctx.MemoryPath, filepath.FromSlash(h.rel))
-		if rel, err := filepath.Rel(base, shown); err == nil {
-			shown = rel
-		}
+		shown := recallShownPath(ctx, h.rel)
 		mark := "guclu"
 		if !h.strong {
 			mark = "zayif"
 		}
-		env.printf("- `%s` (not: %s · %s)\n", filepath.ToSlash(shown), h.noteAt.Format("2006-01-02 15:04"), mark)
+		env.printf("- `%s` (not: %s · %s)\n", shown, h.noteAt.Format("2006-01-02 15:04"), mark)
 		for j, c := range h.changes {
 			if j == 2 {
 				env.printf("    … +%d dosya\n", len(h.changes)-2)

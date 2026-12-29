@@ -7,9 +7,11 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/Xeressa7/agent-context/go/internal/jsonx"
+	"github.com/Xeressa7/agent-context/go/internal/store"
 	"github.com/Xeressa7/agent-context/go/internal/update"
 )
 
@@ -48,6 +50,8 @@ var hookEntries = []hookEntry{
 	// Silent unless the user asks a continuity question; then the identity
 	// package of the personal layer comes in (paid only when asked).
 	{"UserPromptSubmit", "prompt", "", "", 10, ""},
+	// Sends the shared memory from time to time: a session may stay open for days.
+	{"Stop", "sync", "", "", 10, ""},
 }
 
 const recallMatcher = "Read|Edit|MultiEdit|Write|NotebookEdit"
@@ -470,6 +474,12 @@ func installHooks(write bool) ([]string, bool) {
 	}
 
 	changed := false
+	for _, event := range []string{"SessionStart", "SessionEnd"} {
+		if dropOldSync(settings, event) {
+			changed = true
+			report = append(report, "- settings.json["+event+"]: eski sync.sh kaldirildi")
+		}
+	}
 	for _, hook := range hookEntries {
 		hooksObj, err := settings.ObjectStrict("hooks")
 		if err != nil {
@@ -661,12 +671,55 @@ func installHooks(write bool) ([]string, bool) {
 	return report, failed
 }
 
+// dropOldSync removes the calls of the script `ctx hook` replaces, and a group
+// left empty by that. Everything else in the event stays.
+func dropOldSync(settings *jsonx.Object, event string) (dropped bool) {
+	value, _ := settings.Get("hooks")
+	hooks, ok := value.(*jsonx.Object)
+	if !ok {
+		return false
+	}
+	value, _ = hooks.Get(event)
+	groups, _ := value.([]any)
+	keep := []any{}
+	for _, item := range groups {
+		if group, ok := item.(*jsonx.Object); ok {
+			value, _ := group.Get("hooks")
+			list, _ := value.([]any)
+			rest := slices.DeleteFunc(slices.Clone(list), func(h any) bool {
+				entry, ok := h.(*jsonx.Object)
+				if !ok {
+					return false
+				}
+				command, _ := entry.Get("command")
+				text, _ := command.(string)
+				return strings.Contains(text, "/.sync/sync.sh")
+			})
+			if len(rest) < len(list) {
+				dropped = true
+				group.Set("hooks", rest)
+				if len(rest) == 0 {
+					continue
+				}
+			}
+		}
+		keep = append(keep, item)
+	}
+	if dropped {
+		hooks.Set(event, keep)
+	}
+	return dropped
+}
+
 // installQualityGate wires the memory repo's pre-commit gate.
 //
 // The hook carries NO validation logic: it calls the one engine, `ctx validate`.
 func installQualityGate(memory string, write bool) ([]string, bool) {
 	var report []string
 	failed := false
+	if store.InShared(memory) {
+		return append(report, "= ortak hafiza deposunun kapisi gecerli"), false
+	}
 	if _, err := os.Stat(filepath.Join(memory, ".git")); err != nil {
 		return append(report, "! hafiza bir git reposu degil — kalite kapisi atlandi"), false
 	}

@@ -114,6 +114,26 @@ func TestBootstrapKeepsUserSettings(t *testing.T) {
 	}
 }
 
+// The old sync script goes, whatever else shares its place stays.
+func TestBootstrapReplacesOldSync(t *testing.T) {
+	home, _ := bootstrapArea(t)
+	path := filepath.Join(home, ".claude", "settings.json")
+	writeFile(t, path, `{"hooks": {
+		"SessionStart": [{"hooks": [{"type": "command", "command": "benim.sh"}, {"type": "command", "command": "sh \"$HOME/.memory/.sync/sync.sh\" start"}]}],
+		"SessionEnd": [{"matcher": "x", "hooks": [{"type": "command", "command": "sh \"$HOME/.memory/.sync/sync.sh\" end"}]}]}}`)
+	if report, failed := installHooks(true); failed {
+		t.Fatal(report)
+	}
+	raw := readFile(t, path)
+	if strings.Contains(raw, "sync.sh") || !strings.Contains(raw, "benim.sh") || strings.Contains(raw, `"x"`) ||
+		!strings.Contains(raw, `"Stop"`) || strings.Count(raw, "hook sync") != 1 {
+		t.Errorf("settings:\n%s", raw)
+	}
+	if installHooks(true); readFile(t, path) != raw {
+		t.Error("the second run changed something")
+	}
+}
+
 func TestBootstrapBrokenSettingsUntouched(t *testing.T) {
 	home, _ := bootstrapArea(t)
 	bozuk := "{ bu gecerli json degil"

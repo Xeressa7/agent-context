@@ -267,7 +267,7 @@ func lostRepos(repos []codeRepo, ctx store.Context) []codeRepo {
 	if len(repos) < 2 {
 		return repos
 	}
-	boundary, err := filepath.Abs(filepath.Dir(ctx.ManifestPath))
+	boundary, err := filepath.Abs(ctx.ProjectDir())
 	if err != nil {
 		return repos
 	}
@@ -496,21 +496,17 @@ func printLost(env Env, ctx store.Context, hits []lostHit, top int) {
 		return
 	}
 	env.printf("⚠ KAYIP SEMBOL — notun andigi tanimlayici/dosya kodda artik yok (%d not):\n", len(hits))
-	base := filepath.Dir(ctx.ManifestPath)
 	for i, h := range hits {
 		if top > 0 && i == top {
 			env.printf("  … +%d not daha: `ctx stale`\n", len(hits)-top)
 			break
 		}
-		shown := filepath.Join(ctx.MemoryPath, filepath.FromSlash(h.rel))
-		if rel, err := filepath.Rel(base, shown); err == nil {
-			shown = rel
-		}
+		shown := recallShownPath(ctx, h.rel)
 		mark := ""
 		if h.removal {
 			mark = " (kaldirma/sokum notu: kasitli olabilir)"
 		}
-		env.printf("- `%s`%s\n", filepath.ToSlash(shown), mark)
+		env.printf("- `%s`%s\n", shown, mark)
 		if len(h.symbols) > 0 {
 			env.printf("    sembol: %s\n", joinMax(h.symbols, 4))
 		}

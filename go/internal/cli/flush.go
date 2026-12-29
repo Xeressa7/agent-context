@@ -330,6 +330,9 @@ func HookFlush(env Env, opts FlushOptions) int {
 	if os.Getenv(flushRecursionEnv) != "" {
 		return 0
 	}
+	if opts.Reason != "precompact" {
+		defer sendAtEnd()
+	}
 	tool := opts.Tool
 	if tool == "" {
 		tool = "claude"

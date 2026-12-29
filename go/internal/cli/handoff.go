@@ -62,7 +62,7 @@ var (
 	// kapattigi acilis tirnagina bagli oldugundan deger elle ayristirilir
 	// (RE2 geri referans desteklemez).
 	handoffSecretPattern = regexp.MustCompile(
-		`(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b(['"]?)(\s*[:=]\s*)`)
+		`(?i)(?:^|[^\p{L}\p{N}])[\p{L}\p{N}_-]*(api[_-]?key|secret|token|password|passwd|pwd|parola|[şs][iıİ]fre)(['"]?)(\s*[:=]\s*)`)
 	handoffTokenPattern = regexp.MustCompile(`[A-Za-z0-9+/=_.-]{16,}`)
 )
 

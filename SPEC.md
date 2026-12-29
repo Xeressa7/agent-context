@@ -13,6 +13,10 @@ repoda (hafıza reposu dahil) commit atılmaz — dosyalar hazırlanır, `git st
 gösterilir, karar kullanıcınındır. Remote push ayrıca PII taraması kapanmadan
 gündeme bile gelmez.
 
+**Tek istisna ortak hafızanın kendisidir** (`~/.memory`, uzak deposunu kullanıcı
+bir kez tanımlamışsa): oturum kancaları onu commit'ler ve gönderir; gizli değer taraması
+her dosyada gönderimden önce koşar. Bkz. "Ortak hafıza". Kod depoları için kural değişmez.
+
 ## Geçerlilik: iki bağımsız eksen
 
 | alan | değerler | anlamı |
@@ -602,6 +606,54 @@ katmanda geçerlidir.
 
 **Eski yedek düzen:** genel hafızayı gösteren bir `context.yaml` (ör. `~/context.yaml`)
 genel katman olarak çözülür ve `ctx doctor` silinebilir diye uyarır.
+
+## Ortak hafıza — tek depo, birden çok proje ve bilgisayar
+
+`~/.memory` tek özel depodur: kökü kişisel katman, `projects/<id>/` her biri tam bir
+proje hafızasıdır. Kişisel katman `projects/`'i not saymaz.
+
+**Kimlik `origin` uzak adresidir**; klasör adı, yol, proje adı ya da başka bir uzak adres
+değildir. `projects/<id>/project.yaml` `name` ve normalize `remotes` (host/sahip/depo;
+kimlik bilgisi ve makine yolu asla) taşır. Bilinen projenin içinde duran, kendi projesi
+olmayan depo konumundan üst projeye çözülür ve hiçbir yere yazılmaz. Başka depolar yalnız
+elle bağlanır: `ctx project add-remote <adres>`. Makineye özgü yollar
+`${XDG_DATA_HOME:-~/.local/share}/agent-memory/state/` altındadır.
+
+**Çözümleme:** en yakın `context.yaml`; hafıza klasörü bu makinede yoksa ve proje
+biliniyorsa `<proje>/.memory` bağı kurulur (Windows: junction) ve `.git/info/exclude`'a
+`/.memory` yazılır — var olan klasör ya da bağ değiştirilmez. `context.yaml` yoksa git
+deposunun uzak adresi eşlenir, projeye hiçbir şey yazılmaz. Bilinmeyen projeye klasör ilk
+notla açılır. `$HOME`, geçici dizinler ve git olmayan klasörler kişisel katmandadır.
+
+**Eşitleme** düz git'tir, bilgisayar başına tek kilitle; zorla gönderme, `reset --hard`,
+`clean`, `stash`, `rebase` yoktur. Kod: `go/internal/memsync`.
+
+- **Oturum başı (çek):** yerel değişiklik commit'lenir, en çok 4 sn'lik fetch, birleştirme,
+  sonra harita. Çevrimdışıysa eldekiyle sürer.
+- **Oturum sonu ve tur sonu (gönder):** arka planda commit → fetch → birleştir → push; push
+  yarışında bir kez yineler. Tur sonunda (`Stop`) yalnız son gönderimden 3 dakika geçtiyse.
+  Gönderecek bir şey yoksa ağa çıkmaz. `CTX_SYNC=off` kapatır, `ctx sync` elle koşturur.
+- **Birleştirme** çalışma ağacına dokunmadan hesaplanır, ileri sarma olarak alınır. Git
+  yazılmakta olan bir dosyanın üstüne yazmayı reddederse her şey yerinde kalır, sonraki koşu
+  yeniden dener. Yarım birleştirme ve çakışma işareti hiç oluşmaz.
+- **Çakışma:** `capture-log.jsonl`, `profil/Son-Oturum.md` ve `profil/Kurallar.md` iki tarafı
+  da alır. Diğer dosyada yerel sürüm kalır, öteki sürüm bütünüyle yanına `<not>.md.conflict-<özet>` olarak
+  yazılır (not sayılmaz, aranmaz). Silme, değişikliğe yenilir.
+- **Toplu silme:** bir hafızanın notlarının %80'i (kimlik dosyası da gittiyse yarısı) başka
+  yere taşınmadan silinmişse commit'lenmez, HEAD'den geri yüklenir. Bilerek silmek:
+  `ctx project remove <id>`; büyük ayıklama elle commit ister.
+- **Gizli değer:** yeni bir anahtar/parola ya da geçerli kimlik numarası taşıyan dosya
+  commit'lenmez, gerisi gider. Elle atılmış commit'ler de push'tan önce taranır; bulgu varsa
+  hiçbir şey gönderilmez. E-posta, telefon ve IBAN engellemez.
+- **Oturum başında söylenenler**, konu başına en çok bir satır: her diğer bilgisayarın son
+  kaydı ve projeleri (commit başlığı `sync: <bilgisayar> <tarih>`), birleştirilecek kopya,
+  gönderilmeyen dosya, geri yüklenen klasör, insan bekleyen durum (yarım git işlemi, başka
+  dal, giriş reddi, bir günü aşan başarısız gönderim). Sürdürülen oturum yalnız sonuncuyu
+  görür. Ayrıntı `ctx doctor`'da.
+
+Var olan hafıza deposu `scripts/import_memory.py` ile bütün geçmişiyle taşınır; ham dökümler
+dışarıda kalır, geçmişteki her gizli değer tek tek onay ister. Eski klasörün yerine bağ:
+`ctx project adopt`.
 
 ## Davranış sözleşmesi
 
